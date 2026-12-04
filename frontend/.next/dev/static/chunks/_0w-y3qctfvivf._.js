@@ -1,0 +1,5 @@
+(globalThis["TURBOPACK_CHUNK_LISTS"] || (globalThis["TURBOPACK_CHUNK_LISTS"] = [])).push({
+    script: "object"==typeof document?document.currentScript:void 0,
+    chunks: ["static/chunks/[root-of-the-server]__0vl95_1w58k9_._.css","static/chunks/node_modules_next_dist_11z0esw1whiw4._.js","static/chunks/src_154-p6zwstgy4._.js","static/chunks/node_modules_@base-ui_react_internals_1ntcpw71nrfed._.js","static/chunks/node_modules_@base-ui_react_utils_1tsaznry5_9bu._.js","static/chunks/node_modules_@base-ui_react_select_0ncuse3ld44ac._.js","static/chunks/node_modules_@base-ui_react_floating-ui-react_1r-9ay9hr_bpu._.js","static/chunks/node_modules_@base-ui_react_0tfc-mpbpayoi._.js","static/chunks/node_modules_recharts_es6_util_1qotmjv5yzcug._.js","static/chunks/node_modules_recharts_es6_component_1dt9ytf1k005w._.js","static/chunks/node_modules_recharts_es6_state_1c8ylpx7kh6-v._.js","static/chunks/node_modules_recharts_es6_cartesian_0xg8wcbz60vdw._.js","static/chunks/node_modules_recharts_es6_00-j6wtnhb513._.js","static/chunks/node_modules_1_gwz86ccnugw._.js"],
+    source: "entry"
+});

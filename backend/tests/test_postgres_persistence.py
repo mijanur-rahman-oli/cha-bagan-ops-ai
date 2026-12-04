@@ -143,7 +143,8 @@ def test_ready_health_and_instance_header(instances):
     assert r.json()["checks"]["store"] is True and r.json()["storage"] == "postgres"
     assert r.json()["instance"] == "api-1" and r.headers["X-Instance-Id"] == "api-1"
     h = api1.get("/health")
-    assert h.json() == {"status": "ok", "instance": "api-1", "storage": "postgres"}
+    assert h.json() == {"status": "ok", "instance": "api-1", "instance_id": "api-1", "storage": "postgres",
+                        "db": "up"}
     assert h.headers["X-Instance-Id"] == "api-1"
 
 

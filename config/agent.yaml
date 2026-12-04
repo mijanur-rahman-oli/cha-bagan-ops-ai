@@ -36,3 +36,9 @@ budgets:                    # per incident unless stated
 approvals:
   timeout_minutes: 10
   on_timeout: escalate      # never auto-approve
+
+platform:                   # R17 worker + 14B platform alerts (GET /platform/observability); edits apply live
+  worker_heartbeat_seconds: 5      # backend/worker writes worker_heartbeat this often
+  worker_stale_seconds: 15         # alert (b): no heartbeat for longer than this = worker stalled
+  queue_age_threshold_seconds: 60  # alert (b): oldest pending outbox job older than this
+  revert_window_minutes: 60        # alert (c): self-heal reverts in this window keep the alert firing

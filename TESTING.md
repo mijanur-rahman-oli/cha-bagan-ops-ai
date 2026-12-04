@@ -531,3 +531,76 @@ $env:INSTANCE_ID="api-2"; uvicorn backend.api.main:app --port 8002     # termina
 - `SELECT key, value, actor FROM autonomy_state;` -> `kill_switch`, `global`, `action:*`, `incident:*` rows.
 - `SELECT instance_id, event_type, count(*) FROM history_events GROUP BY 1, 2;` -> events from both instances.
 - `SELECT id, kind, status, attempts, locked_by FROM outbox_jobs;` -> empty until the worker chunk enqueues jobs.
+
+## Chunk 3B — R17 load-balanced serving, separate worker, 14B platform alerts
+
+Not run automatically. Needs PostgreSQL in `.env` (`DATABASE_URL=...`, `STORAGE_ADAPTER=postgres`): the memory
+store is per-process, so a separate worker cannot see the API's queue without it.
+
+### Automated (manual trigger)
+- New suite (memory store, no DB needed): `pytest backend/tests/test_r17_worker_and_lb.py -v`
+  - async enqueue/dedupe -> worker runs once; resume after stop; redelivery replays without a second `action_executed`;
+    no double-claim under 8 racing workers; `/health` + `/ready` instance/DB fields; alerts (a)/(b)/(c) fire and clear.
+- Everything: `pytest backend/tests -q` (default sync action mode is unchanged).
+- Postgres suite (now also checks `/health` `instance_id` + `db`): `pytest backend/tests/test_postgres_persistence.py -v`
+- Architecture guard (core stays stdlib-only): `pytest backend/tests/test_architecture.py -q`
+
+### Start the stack (PowerShell, repo root, venv active; one terminal each)
+```powershell
+$env:INSTANCE_ID="api-1"; uvicorn backend.api.main:app --port 8001          # terminal 1
+$env:INSTANCE_ID="api-2"; uvicorn backend.api.main:app --port 8002          # terminal 2
+$env:WORKER_ID="worker-1"; python -m backend.worker.main                    # terminal 3 (logs "polling every 1.0s")
+docker run --rm --name chabagan-lb -p 8080:8080 -v "${PWD}/stack/lb/nginx.conf:/etc/nginx/nginx.conf:ro" `
+  --add-host=host.docker.internal:host-gateway nginx:1.27.2-alpine           # terminal 4
+```
+
+### Load balancer + instance visibility
+1. `curl.exe -i http://localhost:8080/health` several times -> `X-Instance-Id` alternates `api-1` / `api-2`;
+   body has `"instance_id"`, `"db":"up"`; `X-Upstream` shows `host.docker.internal:8001|8002`.
+2. `curl.exe -i http://localhost:8080/ready` -> 200, `"db":"up"`, `checks.store: true`.
+
+### Incident through the LB, action through the worker
+```powershell
+curl.exe -X POST "http://localhost:8080/scenarios/A/run?reading=corrected"                  # note incident id, e.g. INC-001
+curl.exe http://localhost:8080/platform/observability                                        # alert slo_page_burn: firing
+curl.exe -X POST http://localhost:8080/incidents/INC-001/approvals -H "Content-Type: application/json" `
+  -d '{\"action_id\":\"ACT-1\",\"approver\":\"lead@kolapata.example\",\"role\":\"incident-commander\",\"decision\":\"approve\"}'
+curl.exe -i -X POST "http://localhost:8080/incidents/INC-001/actions?async_mode=true" -H "Content-Type: application/json" `
+  -d '{\"plan_id\":\"PLAN-1\",\"action_id\":\"ACT-1\",\"action\":\"roll_back\",\"channel\":\"gitops\",\"target\":\"DestinationRule/ledger-service\",\"actor\":\"oncall@kolapata.example\",\"idempotency_key\":\"revert-ledger-1\"}'
+```
+- -> `202` with `job_id`, `poll: /platform/jobs/<id>`. Use the attribution target from `GET /incidents/INC-001` if it differs.
+- Same POST again -> `202`, same `job_id`, `"queued": false`.
+- `curl.exe http://localhost:8080/platform/jobs/<id>` -> `status: done`, `locked_by: worker-1`, `result.http_status: 200`.
+- `curl.exe http://localhost:8080/history/INC-001` -> exactly one `action_executed`.
+- Without `?async_mode=true` the action still runs synchronously (200), as before.
+
+### Kill api-1 mid-incident (failover)
+```powershell
+# terminal 5: watch which instance answers
+while ($true) { curl.exe -s -o NUL -D - http://localhost:8080/incidents/INC-001 | Select-String "X-Instance-Id"; Start-Sleep -Milliseconds 500 }
+```
+1. Ctrl+C terminal 1 (or `Get-Process -Id (Get-NetTCPConnection -LocalPort 8001).OwningProcess | Stop-Process`).
+2. Terminal 5 keeps returning 200, now only `X-Instance-Id: api-2`; no 502 reaches the client (nginx retries on 8002).
+3. Re-send the same sync action body through :8080 -> `200`, `"replayed": true`; history still has one `action_executed`.
+4. `curl.exe http://localhost:8080/platform/observability` -> `instance_id: api-2`, incident and history intact.
+5. Restart api-1 -> after `fail_timeout` (10 s) both ids alternate again.
+
+### Worker stop / resume (alert b)
+1. Ctrl+C terminal 3. Queue a job: run scenario B with `?async_mode=true` (`curl.exe -X POST "http://localhost:8080/scenarios/B/run?reading=corrected&async_mode=true"`).
+2. Within 15 s: `worker_alive: true` still. After > 15 s: `worker_alive: false`, alert `worker_stalled_or_queue_aged`
+   `firing` with evidence `worker heartbeat stale` and `work queued with no live worker`, `queue_depth: 1`.
+3. Restart the worker (same `WORKER_ID`) -> it resumes the queued job; job `done`; alert `cleared` within one poll.
+4. Queue-age variant: set `platform.queue_age_threshold_seconds: 10` in `config/agent.yaml` (no restart), stop the
+   worker, queue a job, wait 11 s -> evidence `action queue age exceeded`.
+
+### Self-healing controller revert (alert c)
+1. Restart api-1, api-2 and the worker with `$env:SIMULATED_SELF_HEAL="Deployment/ledger-service=argocd"`.
+2. Run a cluster-channel action the safety chain allows on that target (e.g. `retry_with_backoff`, approved where
+   required) -> response 200; `GET /history/<id>` has `action_reverted` (controller `argocd`, applied vs restored).
+3. `GET /platform/observability` -> `self_heal_reverted_action: firing` with that evidence; `actions.reverted: 1`.
+   It clears after `platform.revert_window_minutes` (set it to 1 to watch it clear).
+
+### SQL spot checks (`psql "$DATABASE_URL"`)
+- `SELECT id, kind, status, attempts, locked_by, last_error FROM outbox_jobs ORDER BY id;` -> one row per async request.
+- `SELECT worker_id, beat_at, jobs_done, pid FROM worker_heartbeat;` -> `beat_at` moves every ~5 s while the worker runs.
+- Two workers (`WORKER_ID=worker-2` in another terminal) -> `locked_by` shows each job taken by exactly one of them.

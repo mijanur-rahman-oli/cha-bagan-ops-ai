@@ -32,6 +32,7 @@ class SimulatedCluster:
         self._ledger: dict[str, dict[str, Any]] = {}
         self._faults = dict(faults or {})          # target -> error message, to rehearse failures
         self._broken = frozenset(broken_values)
+        self._self_heal: dict[str, str] = {}       # target -> controller that restores Git state after a direct edit
 
     # setup / inspection -----------------------------------------------------
     def seed(self, revisions: Iterable[ConfigRevision]) -> None:
@@ -43,6 +44,12 @@ class SimulatedCluster:
     def inject_fault(self, target: str, error: str) -> None:
         with self._lock:
             self._faults[target] = error
+
+    def enable_self_heal(self, target: str, controller: str = "argocd") -> None:
+        """Rehearse 14B alert (c): a self-healing controller owns `target` and immediately restores the value
+        that was live before any direct `cluster` edit (the safety chain normally refuses such edits first)."""
+        with self._lock:
+            self._self_heal[target] = controller
 
     def clear_fault(self, target: str) -> None:
         with self._lock:
@@ -92,6 +99,14 @@ class SimulatedCluster:
                       "healthy": value not in self._broken, "replayed": False}
             if value in self._broken:
                 result["warning"] = f"{field}={value!r} is not a serviceable value; expect the symptom to persist"
+            controller = self._self_heal.get(target)
+            if controller is not None:
+                if previous is None:
+                    self._live.pop((target, field), None)
+                else:
+                    self._live[(target, field)] = previous
+                result.update(reverted_by=controller, restored=previous, live_value=previous,
+                              healthy=previous is not None and previous not in self._broken)
             self._ledger[idempotency_key] = {"result": copy.deepcopy(result), "undo": (target, field, previous)}
             return result
 

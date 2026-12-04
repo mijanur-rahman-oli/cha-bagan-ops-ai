@@ -211,18 +211,10 @@ class RemediationEngine:
             return parsed
         req = parsed
         # 2. identifier
-        incident = self._store.get_incident(incident_id)
-        if incident is None:
-            return unknown_incident(incident_id)
-        revisions = list(self._changes.revisions(incident.scenario_ref))
-        known = self._known_targets(incident, revisions)
-        if req.target not in known:
-            return Result.error(404, "UNKNOWN_TARGET", f"{req.target} is not a known mesh object or workload",
-                                "use a target from the incident's attribution or revisions; none is substituted",
-                                target=req.target)
-        if req.revert_of and not any(r.id == req.revert_of for r in revisions):
-            return Result.error(404, "UNKNOWN_REVISION", f"revision {req.revert_of} not found",
-                                "use a revision id from GET /revisions", revision=req.revert_of)
+        found = self._identify(incident_id, req)
+        if isinstance(found, Result):
+            return found
+        incident, revisions = found
         # 3. idempotency: replay returns the original outcome whatever the current status
         history = list(self._store.history(incident_id))
         prior = next((e for e in history if e.event_type in _OUTCOME_EVENTS
@@ -252,6 +244,15 @@ class RemediationEngine:
         if req.rung == "escalate":
             return self._escalate(incident, req)
         return self._dispatch(incident, req)
+
+    def precheck(self, incident_id: str, body: Mapping[str, Any]) -> Result | None:
+        """Steps 1-2 only (field/type, identifier) for a dispatch queued to the worker (R17 async mode).
+        Never acts and writes no history; idempotency, approval and state are judged when the worker runs it."""
+        parsed = self._parse(incident_id, body)
+        if isinstance(parsed, Result):
+            return parsed
+        found = self._identify(incident_id, parsed)
+        return found if isinstance(found, Result) else None
 
     def safety_check(self, payload: Mapping[str, Any]) -> tuple[bool, str]:
         """Re-run the gate at saga time (R11 step 1). Payload is what _dispatch sends to the port."""
@@ -308,6 +309,20 @@ class RemediationEngine:
             return revert_of
         return ActionRequest(incident_id, values["plan_id"], values["action_id"], values["action"], values["target"],
                              values["actor"], values["idempotency_key"], dry_run, channel, revert_of)
+
+    def _identify(self, incident_id: str, req: ActionRequest) -> tuple[Incident, list[Any]] | Result:
+        incident = self._store.get_incident(incident_id)
+        if incident is None:
+            return unknown_incident(incident_id)
+        revisions = list(self._changes.revisions(incident.scenario_ref))
+        if req.target not in self._known_targets(incident, revisions):
+            return Result.error(404, "UNKNOWN_TARGET", f"{req.target} is not a known mesh object or workload",
+                                "use a target from the incident's attribution or revisions; none is substituted",
+                                target=req.target)
+        if req.revert_of and not any(r.id == req.revert_of for r in revisions):
+            return Result.error(404, "UNKNOWN_REVISION", f"revision {req.revert_of} not found",
+                                "use a revision id from GET /revisions", revision=req.revert_of)
+        return incident, revisions
 
     def _known_targets(self, incident: Incident, revisions: Sequence[Any]) -> set[str]:
         known = {f"{r.object_kind}/{r.object_name}" for r in revisions}
@@ -436,6 +451,16 @@ class RemediationEngine:
                             response=response, **common)
             self._rec.event(req.action_id, EventType.ACTION_EXECUTED, req.actor, f"applied on {incident.id}",
                             idempotency_key=req.idempotency_key)
+            if outcome.get("reverted_by"):
+                # 14B alert (c): the adapter saw a self-healing controller undo the change it just applied.
+                applied = outcome.get("applied") or {}
+                self._rec.event(incident.id, EventType.ACTION_REVERTED, str(outcome["reverted_by"]),
+                                f"{outcome['reverted_by']} reverted {req.action} on {req.target}",
+                                controller=str(outcome["reverted_by"]), target=req.target,
+                                field=applied.get("field") or payload.get("field"),
+                                applied=applied.get("to") or payload.get("to_value"),
+                                restored=outcome.get("restored"), idempotency_key=req.idempotency_key,
+                                action_id=req.action_id, channel=req.channel)
         else:
             history = list(self._store.history(incident.id))
             tried = [e.data.get("rung", "") for e in history if e.event_type in _OUTCOME_EVENTS] + [req.rung]

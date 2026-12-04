@@ -57,6 +57,7 @@ class EventType(str, Enum):
     ACTION_FAILED = "action_failed"
     ACTION_REPLAYED = "action_replayed"
     ACTION_REFUSED = "action_refused"
+    ACTION_REVERTED = "action_reverted"      # 14B: a self-healing controller undid an applied platform action
     VERIFICATION_FAILED = "verification_failed"
     CLOSURE_REFUSED = "closure_refused"
     RECOVERY_VERIFIED = "recovery_verified"

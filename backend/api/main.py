@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import Any, Literal
 
@@ -20,10 +21,12 @@ from backend.core.domain.models import to_display
 from backend.core.domain.serialize import to_jsonable
 from backend.core.domain.state_machine import Incident, InvalidTransition
 from backend.core.engines.guardrails import scan_text
+from backend.core.engines.platform_alerts import PlatformSnapshot, action_counts, evaluate, worker_alive
 from backend.core.engines.remediation import Result
 from backend.core.services.incident_service import UnknownRecord
 
-app = FastAPI(title="CHA-BAGAN OPS AI", version="0.2.0")
+log = logging.getLogger("ops.api")
+app = FastAPI(title="CHA-BAGAN OPS AI", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                    allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Instance-Id"])
 c = build()
@@ -181,12 +184,38 @@ def _flags(record_id: str, kind: str, text: str) -> list[str]:
     return list(flag.patterns) if flag is not None else []
 
 
+def _enqueue(kind: str, payload: dict[str, Any], dedupe_key: str | None) -> JSONResponse:
+    """Queue a job for backend/worker in the shared outbox. A repeated dedupe key returns the existing job."""
+    job_id = c.store.enqueue_job(kind, payload, dedupe_key)
+    job = c.store.get_job(job_id) if job_id is not None else c.store.job_by_dedupe(str(dedupe_key))
+    if job is None:      # dedupe hit on a job removed by a concurrent reset: queue it again
+        job = c.store.get_job(c.store.enqueue_job(kind, payload, dedupe_key))
+    return JSONResponse({
+        "queued": job_id is not None, "job_id": job["id"], "kind": kind, "status": job["status"],
+        "dedupe_key": dedupe_key, "queued_by": c.instance, "poll": f"/platform/jobs/{job['id']}",
+        "result": to_jsonable(job.get("result")),
+        "note": "a worker process (python -m backend.worker.main) runs queued jobs" if job_id is not None
+        else "already queued with this idempotency key; the existing job is returned",
+    }, status_code=202)
+
+
+def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+    view = to_jsonable(job)
+    for name in ("created_at", "updated_at", "locked_at"):
+        if isinstance(job.get(name), datetime):
+            view[f"{name}_display"] = to_display(job[name])
+    return view
+
+
 # ---------------------------------------------------------------------------------------------------- health / config
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "instance": c.instance, "storage": c.storage_name}
+    """Liveness (always 200 while the process serves) plus real DB connectivity for the operator."""
+    db_ok = c.store.ping()
+    return {"status": "ok" if db_ok else "degraded", "instance": c.instance, "instance_id": c.instance,
+            "storage": c.storage_name, "db": "up" if db_ok else "down"}
 
 
 @app.get("/ready")
@@ -199,7 +228,8 @@ def ready() -> JSONResponse:
         checks["slo_config"] = False
     ok = all(checks.values())
     return JSONResponse({"ready": ok, "checks": checks, "reasoning": c.reasoning_name, "instance": c.instance,
-                         "storage": c.storage_name}, status_code=200 if ok else 503)
+                         "instance_id": c.instance, "storage": c.storage_name,
+                         "db": "up" if checks["store"] else "down"}, status_code=200 if ok else 503)
 
 
 @app.post("/admin/reset")
@@ -306,9 +336,14 @@ def revisions(scenario_id: str | None = None, incident_id: str | None = None, re
 # ---------------------------------------------------------------------------------------------------- incidents
 
 
-@app.post("/scenarios/{scenario_id}/run")
-def run_scenario(scenario_id: str, reading: str | None = None, actor: str = "operator") -> dict[str, Any]:
+@app.post("/scenarios/{scenario_id}/run", response_model=None)
+def run_scenario(scenario_id: str, reading: str | None = None, actor: str = "operator",
+                 async_mode: bool = False) -> dict[str, Any] | JSONResponse:
     ref = _ref(scenario_id, reading)
+    if async_mode:
+        c.telemetry.scenario(ref)                    # unknown scenario -> 404 now, not in the worker
+        # No dedupe key: the worker's scenario lock + window de-duplication already make re-runs replay.
+        return _enqueue("analyze_scenario", {"scenario_ref": ref, "actor": actor}, None)
     with c.store.exclusive(f"scenario:{ref}"):     # one instance de-duplicates a scenario at a time
         incident, replayed = c.service.run_scenario(ref, actor)
     if incident is None:
@@ -357,9 +392,21 @@ async def approvals(incident_id: str, request: Request) -> JSONResponse:
 
 
 @app.post("/incidents/{incident_id}/actions")
-async def actions(incident_id: str, request: Request) -> JSONResponse:
+async def actions(incident_id: str, request: Request, async_mode: bool = False) -> JSONResponse:
     body = await _json(request)
     key = body.get("idempotency_key")
+
+    if async_mode:
+        # R17: field/type and identifier are checked here (same 422/404 as sync); the separate worker runs
+        # idempotency -> approval -> state -> dispatch. One job per (incident, idempotency_key).
+        def queue() -> JSONResponse:
+            problem = c.remediation.precheck(incident_id, body)
+            if problem is not None:
+                return _reply(problem)
+            return _enqueue("dispatch_action", {"incident_id": incident_id, "body": body},
+                            f"action:{incident_id}:{key}")
+
+        return await run_in_threadpool(queue)
 
     def run() -> Result:
         if not isinstance(key, str):
@@ -432,3 +479,60 @@ def history(entity_id: str) -> list[dict]:
     if not events:
         raise UnknownRecord("entity", entity_id)
     return to_jsonable(events)
+
+
+# ---------------------------------------------------------------------------------------------------- platform (R17/14B)
+
+
+@app.get("/platform/jobs/{job_id}")
+def platform_job(job_id: int) -> dict[str, Any]:
+    job = c.store.get_job(job_id)
+    if job is None:
+        raise UnknownRecord("job", str(job_id))
+    return _job_view(job)
+
+
+def _snapshot() -> PlatformSnapshot:
+    db_ok = c.store.ping()
+    if not db_ok:
+        return PlatformSnapshot(c.instance, False)
+    try:
+        incidents = list(c.service.incidents())
+        events = [e for i in incidents for e in c.store.history(i.id)]
+        return PlatformSnapshot(c.instance, True, c.store.heartbeats(), c.store.queue_stats(), incidents, events)
+    except Exception as exc:  # store dropped between ping and read: report it, never 500 the health page
+        log.warning("platform snapshot failed: %s", exc)
+        return PlatformSnapshot(c.instance, False)
+
+
+@app.get("/platform/observability")
+def platform_observability() -> dict[str, Any]:
+    """14B / R13: the platform watching itself. Alert thresholds come from config/agent.yaml `platform:`."""
+    thresholds = c.platform()
+    now = c.wall.now()
+    snap = _snapshot()
+    alerts = evaluate(snap, thresholds, now)
+    newest = snap.newest_heartbeat
+    q = snap.queue
+    return {
+        "instance_id": c.instance, "storage": c.storage_name,
+        "db": {"ok": snap.db_ok, "status": "up" if snap.db_ok else "down"},
+        "worker_alive": worker_alive(snap, thresholds),
+        "worker_last_heartbeat": newest.beat_at.isoformat() if newest else None,
+        "worker_last_heartbeat_display": to_display(newest.beat_at) if newest else None,
+        "worker_heartbeat_age_seconds": round(newest.age_seconds, 1) if newest else None,
+        "workers": [{"worker_id": h.worker_id, "last_heartbeat": h.beat_at.isoformat(),
+                     "age_seconds": round(h.age_seconds, 1), "jobs_done": h.jobs_done, "pid": h.pid,
+                     "alive": h.age_seconds <= thresholds.worker_stale_seconds} for h in snap.heartbeats],
+        "queue_depth": q.depth if q else None,
+        "queue_oldest_age_seconds": round(q.oldest_pending_age_seconds, 1)
+        if q and q.oldest_pending_age_seconds is not None else (0.0 if q else None),
+        "queue": {"pending": q.pending, "running": q.running, "failed": q.failed, "done": q.done,
+                  "oldest_pending_id": q.oldest_pending_id} if q else None,
+        "actions": action_counts(snap.events),
+        "open_incidents": sum(1 for i in snap.incidents if i.status.value != "RESOLVED"),
+        "alerts": [a.as_dict() for a in alerts],
+        "firing": [a.id for a in alerts if a.firing],
+        "thresholds": thresholds.as_dict(),
+        "generated_at": now.isoformat(), "generated_at_display": to_display(now),
+    }

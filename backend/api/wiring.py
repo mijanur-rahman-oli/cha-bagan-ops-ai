@@ -1,4 +1,5 @@
-"""Composition root: choose adapters from .env and config/agent.yaml, and wire the Wave 1 + Wave 2 engines."""
+"""Composition root: choose adapters from .env and config/agent.yaml, and wire the Wave 1-3 engines.
+Shared by the API instances (backend/api/main.py) and the outbox worker (backend/worker/main.py)."""
 from __future__ import annotations
 
 import os
@@ -21,6 +22,7 @@ from backend.core.domain.models import to_utc
 from backend.core.domain.state_machine import Incident
 from backend.core.engines.agent_loop import AgentLoop, AutonomyControl, CoreTools, Corrections
 from backend.core.engines.guardrails import AgentPolicy
+from backend.core.engines.platform_alerts import PlatformThresholds
 from backend.core.engines.remediation import RemediationEngine
 from backend.core.engines.safety_chain import SafetyPolicy
 from backend.core.engines.verification import VerificationEngine
@@ -57,6 +59,8 @@ class Container:
     control: AutonomyControl
     corrections: Corrections
     agent: AgentLoop
+    wall: Clock                                   # real time for platform health (14B); `clock` may be a replay
+    platform: Callable[[], PlatformThresholds]    # re-reads config/agent.yaml `platform:` on every call
 
 
 def _reasoning(agent: dict) -> tuple[str, Reasoning]:
@@ -111,12 +115,22 @@ def _reference_time(telemetry: FixtureTelemetry, clock: Clock) -> Callable[[Inci
     return reference
 
 
+def _self_heal(cluster: SimulatedCluster) -> None:
+    """SIMULATED_SELF_HEAL="DestinationRule/ledger-service=argocd,..." makes the simulated cluster revert direct
+    edits of those targets (rehearses 14B alert c). Unset in normal runs."""
+    for item in (os.getenv("SIMULATED_SELF_HEAL") or "").split(","):
+        target, _, controller = item.strip().partition("=")
+        if target:
+            cluster.enable_self_heal(target.strip(), controller.strip() or "argocd")
+
+
 def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | None = None,
           telemetry: FixtureTelemetry | None = None, clock: Clock | None = None,
-          store: Store | None = None) -> Container:
+          store: Store | None = None, platform_clock: Clock | None = None) -> Container:
     """Keyword overrides exist for tests and demos; production wiring comes from .env and config files.
     `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same).
-    `store` injects a storage adapter (tests share one PostgreSQL database between two containers this way)."""
+    `store` injects a storage adapter (tests share one PostgreSQL database between two containers this way).
+    `platform_clock` is the time platform alerts are judged at (default: wall clock, even when `clock` is fixed)."""
     load_env(ROOT / ".env")
     if reasoning is not None:
         name, chosen = type(reasoning).__name__, reasoning
@@ -138,6 +152,7 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
 
     control = AutonomyControl(store, clock, base_policy)
     cluster = SimulatedCluster()
+    _self_heal(cluster)
     saga = GitPrSaga(cluster)
     remediation = RemediationEngine(store, clock, ChannelRouter(cluster, saga), telemetry, telemetry, notifier,
                                     control.effective_policy, reference_time=_reference_time(telemetry, clock))
@@ -150,4 +165,5 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
     agent = AgentLoop(store, clock, agent_reasoning or chosen, tools, control, corrections, lambda: AgentPolicy.from_mapping(_agent_raw()))
     return Container(service, telemetry, store, storage_name, slo, os.getenv("FIXTURE_READING", "corrected"), name,
                      instance, cluster, saga, remediation, verification, workflow, control,
-                     corrections, agent)
+                     corrections, agent, platform_clock or SystemClock(),
+                     lambda: PlatformThresholds.from_mapping(_agent_raw().get("platform")))

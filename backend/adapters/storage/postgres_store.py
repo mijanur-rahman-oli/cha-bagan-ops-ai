@@ -6,7 +6,8 @@ Two API instances (:8001, :8002) and the worker process share one database:
 - idempotency_keys has UNIQUE(scope, idempotency_key): the first recorded outcome of a key wins;
 - `exclusive(name)` takes a session advisory lock so check-then-act code in the core (idempotency replay,
   scenario de-duplication) runs one instance at a time per key;
-- outbox_jobs is claimed with FOR UPDATE SKIP LOCKED, so two workers never take the same job.
+- outbox_jobs is claimed with FOR UPDATE SKIP LOCKED, so two workers never take the same job;
+- worker_heartbeat holds one row per worker id, refreshed every few seconds (14B alert b).
 
 Incidents and events are stored as pickled domain objects (`payload`) next to readable columns/JSONB. The pickle
 is only ever written by this application; anyone with write access to the database can run code in the app, so
@@ -22,6 +23,7 @@ import logging
 import pickle
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 import psycopg
@@ -33,6 +35,7 @@ from backend.core.domain.models import HistoryEvent
 from backend.core.domain.serialize import to_jsonable
 from backend.core.domain.state_machine import Incident
 from backend.core.engines.agent_loop import CONTROL_ENTITY
+from backend.core.engines.platform_alerts import Heartbeat, QueueStats
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -120,6 +123,15 @@ CREATE TABLE IF NOT EXISTS outbox_jobs (
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS outbox_jobs_ready ON outbox_jobs (available_at) WHERE status = 'pending';
+ALTER TABLE outbox_jobs ADD COLUMN IF NOT EXISTS result JSONB;
+
+CREATE TABLE IF NOT EXISTS worker_heartbeat (
+    worker_id   TEXT PRIMARY KEY,
+    beat_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    jobs_done   INTEGER NOT NULL DEFAULT 0,
+    pid         INTEGER
+);
 """
 
 
@@ -329,10 +341,11 @@ class PostgresAuditStore:
             (worker_id, stale_after_seconds, limit)).fetchall())
         return [{"id": r[0], "kind": r[1], "payload": r[2], "attempts": r[3]} for r in rows]
 
-    def complete_job(self, job_id: int, worker_id: str) -> bool:
+    def complete_job(self, job_id: int, worker_id: str, result: Mapping[str, Any] | None = None) -> bool:
         n = self._run(lambda conn: conn.execute(
-            """UPDATE outbox_jobs SET status = 'done', updated_at = now(), last_error = NULL
-               WHERE id = %s AND locked_by = %s AND status = 'running'""", (job_id, worker_id)).rowcount)
+            """UPDATE outbox_jobs SET status = 'done', updated_at = now(), last_error = NULL, result = %s
+               WHERE id = %s AND locked_by = %s AND status = 'running'""",
+            (_json(dict(result)) if result is not None else None, job_id, worker_id)).rowcount)
         return n == 1
 
     def fail_job(self, job_id: int, worker_id: str, error: str, retry_in_seconds: int = 30,
@@ -345,3 +358,55 @@ class PostgresAuditStore:
                WHERE id = %s AND locked_by = %s AND status = 'running'""",
             (max_attempts, retry_in_seconds, error[:2000], job_id, worker_id)).rowcount)
         return n == 1
+
+    _JOB_COLUMNS = ("id, kind, payload, dedupe_key, status, attempts, available_at, locked_by, locked_at, last_error, "
+                    "created_by, created_at, updated_at, result")
+
+    def _job_row(self, row: Sequence[Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        keys = [k.strip() for k in self._JOB_COLUMNS.split(",")]
+        return dict(zip(keys, row))
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        return self._job_row(self._run(lambda conn: conn.execute(
+            f"SELECT {self._JOB_COLUMNS} FROM outbox_jobs WHERE id = %s", (job_id,)).fetchone()))
+
+    def job_by_dedupe(self, dedupe_key: str) -> dict[str, Any] | None:
+        return self._job_row(self._run(lambda conn: conn.execute(
+            f"SELECT {self._JOB_COLUMNS} FROM outbox_jobs WHERE dedupe_key = %s", (dedupe_key,)).fetchone()))
+
+    def release_jobs(self, worker_id: str) -> int:
+        """On worker restart: hand back the jobs this worker id had claimed but not finished, so they resume now
+        instead of waiting for the stale-claim timeout. Their side effects are guarded by idempotency keys."""
+        return self._run(lambda conn: conn.execute(
+            """UPDATE outbox_jobs SET status = 'pending', locked_by = NULL, locked_at = NULL, updated_at = now(),
+                      available_at = now()
+               WHERE locked_by = %s AND status = 'running'""", (worker_id,)).rowcount)
+
+    def queue_stats(self) -> QueueStats:
+        def work(conn: psycopg.Connection) -> QueueStats:
+            counts = dict(conn.execute("SELECT status, count(*) FROM outbox_jobs GROUP BY status").fetchall())
+            oldest = conn.execute(
+                """SELECT id, EXTRACT(EPOCH FROM now() - created_at) FROM outbox_jobs
+                   WHERE status = 'pending' ORDER BY created_at, id LIMIT 1""").fetchone()
+            return QueueStats(int(counts.get("pending", 0)), int(counts.get("running", 0)),
+                              int(counts.get("failed", 0)), int(counts.get("done", 0)),
+                              int(oldest[0]) if oldest else None, float(oldest[1]) if oldest else None)
+
+        return self._run(work)
+
+    # R17 worker heartbeat ---------------------------------------------------------------------------------
+    def beat(self, worker_id: str, jobs_done: int = 0, pid: int | None = None) -> None:
+        self._run(lambda conn: conn.execute(
+            """INSERT INTO worker_heartbeat (worker_id, beat_at, started_at, jobs_done, pid)
+               VALUES (%s, now(), now(), %s, %s)
+               ON CONFLICT (worker_id) DO UPDATE SET beat_at = now(), jobs_done = EXCLUDED.jobs_done,
+                   pid = EXCLUDED.pid""", (worker_id, jobs_done, pid)))
+
+    def heartbeats(self) -> list[Heartbeat]:
+        rows = self._run(lambda conn: conn.execute(
+            """SELECT worker_id, beat_at, EXTRACT(EPOCH FROM now() - beat_at), jobs_done, pid
+               FROM worker_heartbeat ORDER BY beat_at DESC""").fetchall())
+        return [Heartbeat(r[0], r[1] if isinstance(r[1], datetime) else datetime.fromisoformat(str(r[1])),
+                          float(r[2]), int(r[3]), r[4]) for r in rows]

@@ -6,9 +6,9 @@ import { cn } from "@/lib/utils";
 import type { ApiError, GuardRefusal } from "@/types/ops";
 
 const GUARD_CLASS: Record<string, string> = {
-  human_recency: "border-orange-500/40 bg-orange-500/15 text-orange-300",
-  self_heal_ownership: "border-violet-500/40 bg-violet-500/15 text-violet-300",
-  approval: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
+  human_recency: "state state-warn",
+  self_heal_ownership: "state",
+  approval: "state",
 };
 
 /** Keys rendered explicitly; anything else in `extra` is listed generically. */
@@ -21,7 +21,7 @@ function show(value: unknown): string {
 }
 
 export function guardClass(guard: string): string {
-  return GUARD_CLASS[guard] ?? "border-red-500/40 bg-red-500/15 text-red-300";
+  return GUARD_CLASS[guard] ?? "state state-bad";
 }
 
 /** Structured rendering of a backend {error, message, detail, ...extra} body. */
@@ -31,7 +31,7 @@ export default function ApiErrorAlert({ error, className }: { error: ApiError; c
   const rest = Object.entries(x).filter(([k]) => !SHOWN.has(k));
 
   return (
-    <Alert variant="destructive" className={cn("border-red-500/40", className)}>
+    <Alert variant="destructive" className={cn("border-bad/30", className)}>
       <AlertTitle className="flex flex-wrap items-center gap-2">
         <span className="font-mono">
           {error.status ? `${error.status} ` : ""}
@@ -70,7 +70,7 @@ export default function ApiErrorAlert({ error, className }: { error: ApiError; c
                     <span className="text-xs text-foreground">{r.reason}</span>
                   </div>
                   {data.length > 0 && (
-                    <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
+                    <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-xs">
                       {data.map(([k, v]) => (
                         <div key={k} className="contents">
                           <dt className="text-muted-foreground">{k}</dt>
@@ -92,7 +92,7 @@ export default function ApiErrorAlert({ error, className }: { error: ApiError; c
         )}
         {Array.isArray(x.missing_kinds) && (
           <p className="text-xs">
-            Missing evidence: <span className="font-mono text-amber-300">{(x.missing_kinds as string[]).join(", ")}</span>
+            Missing evidence: <span className="font-mono text-warn">{(x.missing_kinds as string[]).join(", ")}</span>
           </p>
         )}
         {typeof x.next_rung === "string" && (
@@ -101,7 +101,7 @@ export default function ApiErrorAlert({ error, className }: { error: ApiError; c
           </p>
         )}
         {rest.length > 0 && (
-          <dl className="grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 font-mono text-xs">
             {rest.map(([k, v]) => (
               <div key={k} className="contents">
                 <dt className="text-muted-foreground">{k}</dt>

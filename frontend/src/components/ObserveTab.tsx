@@ -1,17 +1,31 @@
 "use client";
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { useEffect, useMemo, useState } from "react";
+import { FileDown } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, ReferenceLine, XAxis, YAxis } from "recharts";
 
+import AdvancedSliPanel from "@/components/AdvancedSliPanel";
+import CopyTextSheet from "@/components/CopyTextSheet";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
+  ChartTooltip,
+  ChartTooltipContent,
+  type ChartConfig,
+} from "@/components/ui/chart";
+import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, describeError } from "@/lib/api";
-import { burn, num, pct, scenarioLetter } from "@/lib/format";
+import { TONE, burn, num, pct, scenarioLetter, scenarioReading } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
   HistoryAssumption,
@@ -20,6 +34,7 @@ import type {
   Indicator,
   PathResult,
   Role,
+  SloExportFormat,
   SloPatch,
   SloView,
   TierResult,
@@ -40,33 +55,19 @@ const SOURCE_LABEL: Record<string, string> = {
 };
 
 export default function ObserveTab({ incident, role, onRecomputed, onError }: ObserveTabProps) {
-  if (!incident) {
-    return (
-      <Card>
-        <CardHeader>
-          <CardTitle>No incident selected</CardTitle>
-          <CardDescription>Replay a scenario (A–H) or pick an incident from the list to see its SLI at gateway-edge.</CardDescription>
-        </CardHeader>
-      </Card>
-    );
-  }
+  if (!incident) return null;
   const indicator = incident.indicator;
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-6">
       {indicator ? (
         <>
-          <KpiRow incident={incident} indicator={indicator} />
-          <div className="grid gap-4 xl:grid-cols-5">
-            <ExclusionTable indicator={indicator} className="xl:col-span-3" />
-            <ErrorRateChart indicator={indicator} className="xl:col-span-2" />
+          <StatStrip incident={incident} indicator={indicator} />
+          <div className="grid gap-6 xl:grid-cols-3">
+            <BurnLadder indicator={indicator} className="xl:col-span-2" />
+            <ErrorRateChart indicator={indicator} />
           </div>
-          {indicator.notes.length > 0 && (
-            <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
-              {indicator.notes.map((n) => (
-                <li key={n}>{n}</li>
-              ))}
-            </ul>
-          )}
+          <ExclusionTable indicator={indicator} />
+          {indicator.advanced && <AdvancedSliPanel advanced={indicator.advanced} />}
         </>
       ) : (
         <Alert>
@@ -87,7 +88,7 @@ export default function ObserveTab({ incident, role, onRecomputed, onError }: Ob
   );
 }
 
-// ------------------------------------------------------------------------------------------- KPI cards
+// ------------------------------------------------------------------------------------------- stat strip
 
 function rawRatio(indicator: Indicator) {
   return (indicator.requests_path ?? indicator.metrics_path)?.raw ?? null;
@@ -99,102 +100,192 @@ function worstTier(indicator: Indicator): TierResult | null {
   return [...indicator.tiers].sort((a, b) => a.tier - b.tier)[0] ?? null;
 }
 
-function Kpi({ title, value, sub, tone, children }: {
-  title: string;
+type Tone = "bad" | "warn" | "good" | undefined;
+
+function Stat({ label, value, compare, tone, detail }: {
+  label: string;
   value: string;
-  sub?: string;
-  tone?: "bad" | "warn" | "good";
-  children?: ReactNode;
+  compare: string;
+  tone?: Tone;
+  detail: string[];
 }) {
   return (
-    <Card size="sm">
-      <CardHeader>
-        <CardDescription>{title}</CardDescription>
-        <CardTitle
+    <Tooltip>
+      <TooltipTrigger
+        render={<div className="flex min-w-0 flex-1 cursor-default flex-col gap-2 px-6 py-4 first:pl-0 last:pr-0" />}
+      >
+        <span className="text-xs text-faint">{label}</span>
+        <span
           className={cn(
-            "font-mono text-2xl",
-            tone === "bad" && "text-red-300",
-            tone === "warn" && "text-amber-300",
-            tone === "good" && "text-emerald-300",
+            "font-display text-3xl leading-none font-medium",
+            tone === "bad" && "text-bad",
+            tone === "warn" && "text-warn",
+            tone === "good" && "text-leaf",
           )}
         >
           {value}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-1 text-xs text-muted-foreground">
-        {sub && <p>{sub}</p>}
-        {children}
-      </CardContent>
-    </Card>
+        </span>
+        <span className="truncate text-xs text-muted-foreground">{compare}</span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">
+        {detail.map((d) => (
+          <p key={d}>{d}</p>
+        ))}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
-function KpiRow({ incident, indicator }: { incident: IncidentDetail; indicator: Indicator }) {
+function StatStrip({ incident, indicator }: { incident: IncidentDetail; indicator: Indicator }) {
   const raw = rawRatio(indicator);
   const tier = worstTier(indicator);
   const amp = incident.blast_radius?.amplification ?? null;
   const remaining = indicator.budget.remaining_fraction;
   const allowed = 1 - indicator.objective;
+  const tierBurn = tier ? Math.min(tier.long.burn_rate, tier.short.burn_rate) : null;
 
   return (
-    <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-      <Kpi
-        title="User-visible vs raw error rate"
-        value={pct(indicator.primary.error_rate, 3)}
-        tone={indicator.primary.error_rate > allowed ? "bad" : "good"}
-        sub={`raw ${pct(raw?.error_rate, 3)} · SLI ${pct(indicator.primary.sli, 3)} vs objective ${pct(indicator.objective, 2)}`}
-      >
-        <p>
-          {num(indicator.primary.errors)} / {num(indicator.primary.total)} eligible requests at {indicator.measured_at}
-          {raw ? ` (raw ${num(raw.errors)} / ${num(raw.total)})` : ""}
-        </p>
-        {indicator.paths_agree === false && <p className="text-amber-300">request and metric paths disagree</p>}
-      </Kpi>
+    <Card>
+      <CardContent className="flex flex-col gap-0 sm:flex-row">
+        <Stat
+          label="User-visible error rate"
+          value={pct(indicator.primary.error_rate, 3)}
+          tone={indicator.primary.error_rate > allowed ? "bad" : "good"}
+          compare={`vs ${pct(allowed, 2)} allowed · raw ${pct(raw?.error_rate, 3)}`}
+          detail={[
+            `SLI ${pct(indicator.primary.sli, 3)} vs objective ${pct(indicator.objective, 2)}`,
+            `${num(indicator.primary.errors)} / ${num(indicator.primary.total)} eligible requests at ${indicator.measured_at}`,
+            ...(raw ? [`raw ${num(raw.errors)} / ${num(raw.total)}`] : []),
+            ...(indicator.paths_agree === false ? ["request and metric paths disagree"] : []),
+          ]}
+        />
+        <Separator orientation="vertical" className="hidden sm:block" />
+        <Stat
+          label="Error budget left"
+          value={pct(remaining, 1)}
+          tone={remaining < 0 ? "bad" : remaining < 0.5 ? "warn" : "good"}
+          compare={`${indicator.budget.window_days}-day window · ${pct(indicator.budget.consumed_fraction, 1)} used`}
+          detail={[
+            `${num(indicator.budget.consumed_requests)} of ${num(indicator.budget.budget_requests)} budgeted errors`,
+            `${num(indicator.budget.requests_per_second, 1)} req/s`,
+          ]}
+        />
+        <Separator orientation="vertical" className="hidden sm:block" />
+        <Stat
+          label="Burn rate"
+          value={tierBurn !== null ? burn(tierBurn) : "—"}
+          tone={indicator.firing_tiers.length ? "bad" : "good"}
+          compare={tier ? `tier ${tier.tier} · ${burn(tier.factor)} threshold` : "no tiers"}
+          detail={[
+            `single window ${indicator.single_window.window}: ${burn(indicator.single_window.burn_rate)}`,
+            `firing tiers: ${indicator.firing_tiers.length ? indicator.firing_tiers.join(", ") : "none"}`,
+          ]}
+        />
+        <Separator orientation="vertical" className="hidden sm:block" />
+        <Stat
+          label="Retry amplification"
+          value={amp ? `${amp.load_amplification.toFixed(2)}×` : "—"}
+          tone={amp && amp.load_amplification > 1.5 ? "warn" : undefined}
+          compare={amp ? `${amp.attempts_per_failed_request.toFixed(2)} attempts per failure` : "no blast radius yet"}
+          detail={
+            amp
+              ? [
+                  `${num(amp.total_attempts)} attempts · ${num(amp.retried_attempts)} retried`,
+                  `${num(amp.failed_attempts)} failed (${pct(amp.failed_attempt_rate, 2)})`,
+                ]
+              : ["blast radius not measured yet"]
+          }
+        />
+      </CardContent>
+    </Card>
+  );
+}
 
-      <Kpi
-        title={`${indicator.budget.window_days}-day error budget remaining`}
-        value={pct(remaining, 1)}
-        tone={remaining < 0 ? "bad" : remaining < 0.5 ? "warn" : "good"}
-        sub={`consumed ${pct(indicator.budget.consumed_fraction, 1)}`}
-      >
-        <p>
-          {num(indicator.budget.consumed_requests)} of {num(indicator.budget.budget_requests)} budgeted errors at{" "}
-          {num(indicator.budget.requests_per_second, 1)} req/s
-        </p>
-      </Kpi>
+// ------------------------------------------------------------------------------------------- burn-rate ladder
 
-      <Kpi
-        title="2-window vs single-window burn"
-        value={tier ? `${burn(Math.min(tier.long.burn_rate, tier.short.burn_rate))}` : "—"}
-        tone={indicator.firing_tiers.length ? "bad" : "good"}
-        sub={`single window (${indicator.single_window.window}): ${burn(indicator.single_window.burn_rate)}`}
-      >
-        {tier && (
-          <p>
-            tier {tier.tier} {tier.firing ? "FIRING" : "not firing"} · long {tier.long.window} {burn(tier.long.burn_rate)} / short{" "}
-            {tier.short.window} {burn(tier.short.burn_rate)} vs {burn(tier.factor)}
-          </p>
-        )}
-        <p>
-          firing tiers: {indicator.firing_tiers.length ? indicator.firing_tiers.join(", ") : "none"} · history{" "}
-          <span className="font-mono">{indicator.history_assumption}</span>
-        </p>
-      </Kpi>
+/** Meter scale: the threshold sits at 2/3 of the track, so "over" is visible without one tier dwarfing the rest. */
+function meter(burnRate: number, factor: number): number {
+  return Math.min(100, (burnRate / (factor * 1.5)) * 100);
+}
 
-      <Kpi
-        title="Retry amplification"
-        value={amp ? `${amp.load_amplification.toFixed(2)}×` : "—"}
-        tone={amp && amp.load_amplification > 1.5 ? "warn" : undefined}
-        sub={amp ? `${amp.attempts_per_failed_request.toFixed(2)} attempts per failed request` : "no blast radius yet"}
-      >
-        {amp && (
-          <p>
-            {num(amp.total_attempts)} attempts · {num(amp.retried_attempts)} retried · {num(amp.failed_attempts)} failed (
-            {pct(amp.failed_attempt_rate, 2)})
-          </p>
-        )}
-      </Kpi>
+function WindowMeter({ label, burnRate, factor, firing }: { label: string; burnRate: number; factor: number; firing: boolean }) {
+  return (
+    <div className="flex min-w-36 flex-col gap-1">
+      <div className="flex items-baseline justify-between gap-2 font-mono text-xs">
+        <span className="text-faint">{label}</span>
+        <span className={cn(burnRate >= factor ? "text-foreground" : "text-muted-foreground")}>{burn(burnRate)}</span>
+      </div>
+      <div className="relative">
+        <Progress
+          value={meter(burnRate, factor)}
+          aria-label={`${label} burn ${burn(burnRate)} of ${burn(factor)} threshold`}
+          className={cn(
+            "[&_[data-slot=progress-track]]:h-1.5",
+            firing ? "[&_[data-slot=progress-indicator]]:bg-bad" : "[&_[data-slot=progress-indicator]]:bg-faint",
+          )}
+        />
+        {/* threshold tick */}
+        <span className="absolute top-[-2px] left-2/3 h-2.5 w-px bg-foreground/60" aria-hidden />
+      </div>
     </div>
+  );
+}
+
+function BurnLadder({ indicator, className }: { indicator: Indicator; className?: string }) {
+  const tiers = [...indicator.tiers].sort((a, b) => a.tier - b.tier);
+  return (
+    <Card className={className}>
+      <CardHeader>
+        <CardTitle>Burn rate by window</CardTitle>
+        <CardAction className="font-mono text-xs text-faint">
+          history {indicator.history_assumption} · single {indicator.single_window.window}{" "}
+          {burn(indicator.single_window.burn_rate)}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Tier</TableHead>
+              <TableHead className="text-right">Threshold</TableHead>
+              <TableHead>Long window</TableHead>
+              <TableHead>Short window</TableHead>
+              <TableHead className="text-right">State</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {tiers.map((t) => (
+              <TableRow key={t.tier}>
+                <TableCell className="font-mono">tier {t.tier}</TableCell>
+                <TableCell className="text-right font-mono">{burn(t.factor)}</TableCell>
+                <TableCell>
+                  <WindowMeter label={t.long.window} burnRate={t.long.burn_rate} factor={t.factor} firing={t.firing} />
+                </TableCell>
+                <TableCell>
+                  <WindowMeter label={t.short.window} burnRate={t.short.burn_rate} factor={t.factor} firing={t.firing} />
+                </TableCell>
+                <TableCell className="text-right">
+                  <Badge variant="outline" className={t.firing ? TONE.bad : TONE.neutral}>
+                    {t.firing ? `firing · ${t.action}` : "quiet"}
+                  </Badge>
+                  {t.firing_under_other_assumption && (
+                    <p className="mt-1 text-xs text-faint">flips under the other history assumption</p>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        <p className="text-xs text-faint">Both windows must exceed the threshold for a tier to fire. The tick marks the threshold.</p>
+        {indicator.notes.length > 0 && (
+          <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
+            {indicator.notes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -206,7 +297,7 @@ function ExclusionTable({ indicator, className }: { indicator: Indicator; classN
     <Card className={className}>
       <CardHeader>
         <CardTitle>Exclusion breakdown</CardTitle>
-        <CardDescription>What each rule removed, and the SLI if that one rule were dropped.</CardDescription>
+        <CardDescription>What each rule removed, and the SLI if that one rule were dropped</CardDescription>
       </CardHeader>
       <CardContent>
         <Table>
@@ -248,7 +339,7 @@ function PathRows({ path }: { path: PathResult }) {
             <div className="text-xs text-muted-foreground">{e.rule}</div>
           </TableCell>
           <TableCell>
-            <Badge variant={e.enabled ? "secondary" : "outline"}>{e.enabled ? "enabled" : "disabled"}</Badge>
+            <Badge variant="outline" className={e.enabled ? TONE.neutral : "state opacity-60"}>{e.enabled ? "enabled" : "disabled"}</Badge>
           </TableCell>
           <TableCell className="text-right font-mono">{num(e.removed)}</TableCell>
           <TableCell className="text-right font-mono">{num(e.removed_errors)}</TableCell>
@@ -272,6 +363,12 @@ function PathRows({ path }: { path: PathResult }) {
 
 // ------------------------------------------------------------------------------------------- chart
 
+
+const ERROR_CHART_CONFIG = {
+  raw: { label: "Raw", color: "var(--chart-2)" },
+  userVisible: { label: "User-visible", color: "var(--leaf)" },
+} satisfies ChartConfig;
+
 function ErrorRateChart({ indicator, className }: { indicator: Indicator; className?: string }) {
   const data = [indicator.requests_path, indicator.metrics_path]
     .filter((p): p is PathResult => p !== null)
@@ -285,25 +382,27 @@ function ErrorRateChart({ indicator, className }: { indicator: Indicator; classN
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle>Raw vs user-visible error rate</CardTitle>
-        <CardDescription>Per evidence path, % of requests. Allowed: {budgetLine}%.</CardDescription>
+        <CardTitle>Raw vs user-visible</CardTitle>
+        <CardAction className="font-mono text-xs text-faint">% of requests</CardAction>
       </CardHeader>
-      <CardContent className="h-72">
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.15)" vertical={false} />
-            <XAxis dataKey="source" stroke="#94a3b8" fontSize={12} tickLine={false} />
-            <YAxis stroke="#94a3b8" fontSize={12} tickLine={false} unit="%" width={56} />
-            <Tooltip
-              cursor={{ fill: "rgba(148,163,184,0.08)" }}
-              contentStyle={{ background: "#0f172a", border: "1px solid #334155", borderRadius: 6, fontSize: 12 }}
-              formatter={(value) => `${Number(value).toFixed(3)}%`}
+      <CardContent>
+        <ChartContainer config={ERROR_CHART_CONFIG} className="aspect-auto h-64 w-full">
+          <BarChart data={data} layout="vertical" margin={{ top: 16, right: 16, left: 0, bottom: 0 }}>
+            <CartesianGrid horizontal={false} />
+            <XAxis type="number" tickLine={false} axisLine={false} unit="%" />
+            <YAxis type="category" dataKey="source" tickLine={false} axisLine={false} width={64} />
+            <ChartTooltip cursor={false} content={<ChartTooltipContent indicator="dot" />} />
+            <ChartLegend content={<ChartLegendContent />} />
+            <ReferenceLine
+              x={budgetLine}
+              stroke="var(--bad)"
+              strokeDasharray="4 4"
+              label={{ value: `budget ${budgetLine}%`, position: "top", fill: "var(--bad)", fontSize: 11 }}
             />
-            <Legend wrapperStyle={{ fontSize: 12 }} />
-            <Bar dataKey="raw" name="Raw" fill="#94a3b8" radius={[3, 3, 0, 0]} />
-            <Bar dataKey="userVisible" name="User-visible" fill="#38bdf8" radius={[3, 3, 0, 0]} />
+            <Bar dataKey="raw" fill="var(--color-raw)" radius={4} barSize={12} />
+            <Bar dataKey="userVisible" fill="var(--color-userVisible)" radius={4} barSize={12} />
           </BarChart>
-        </ResponsiveContainer>
+        </ChartContainer>
       </CardContent>
     </Card>
   );
@@ -317,9 +416,18 @@ interface Draft {
   history: HistoryAssumption;
 }
 
-function draftFrom(view: SloView, service: string): Draft {
+/** Service whose SLO the editor shows: the incident's own, else the first configured one (the gateway-edge SLI). */
+function editorService(view: SloView, incidentService: string): string | null {
+  if (view.config.services[incidentService]) return incidentService;
+  return Object.keys(view.config.services)[0] ?? null;
+}
+
+/** null when config/slo.yaml has no SLO for the service: no objective is invented. */
+function draftFrom(view: SloView, service: string | null): Draft | null {
+  const slo = service ? view.config.services[service] : undefined;
+  if (!slo) return null;
   return {
-    objective: view.config.services[service]?.objective ?? 0.999,
+    objective: slo.objective,
     exclusions: Object.fromEntries(view.config.exclusions.map((e) => [e.id, e.enabled])),
     history: view.config.history_assumption,
   };
@@ -332,22 +440,22 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
   onError: (title: string, text: string) => void;
 }) {
   const scenario = scenarioLetter(incident.scenario_ref);
+  // Part II incidents carry "advanced/I": the reading must travel with the letter or /slo resolves Part I data.
+  const reading = scenarioReading(incident.scenario_ref);
+  const [exportFormat, setExportFormat] = useState<SloExportFormat | null>(null);
+  const [exportText, setExportText] = useState<string | null>(null);
   const [view, setView] = useState<SloView | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [lastApplied, setLastApplied] = useState<string | null>(null);
 
-  const service = useMemo(() => {
-    if (!view) return incident.service;
-    if (view.config.services[incident.service]) return incident.service;
-    return Object.keys(view.config.services)[0] ?? incident.service;
-  }, [view, incident.service]);
+  const service = useMemo(() => (view ? editorService(view, incident.service) : null), [view, incident.service]);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const res = await api.getSlo(scenario);
+      const res = await api.getSlo(scenario, reading);
       if (cancelled) return;
       if (!res.ok) {
         setLoadError(describeError(res.error));
@@ -355,18 +463,17 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
       }
       setLoadError(null);
       setView(res.data);
-      const svc = res.data.config.services[incident.service] ? incident.service : Object.keys(res.data.config.services)[0];
-      setDraft(draftFrom(res.data, svc ?? incident.service));
+      setDraft(draftFrom(res.data, editorService(res.data, incident.service)));
     })();
     return () => {
       cancelled = true;
     };
-  }, [scenario, incident.service]);
+  }, [scenario, reading, incident.service]);
 
   const baseline = useMemo(() => (view ? draftFrom(view, service) : null), [view, service]);
 
   const patch: SloPatch | null = useMemo(() => {
-    if (!draft || !baseline) return null;
+    if (!draft || !baseline || !service) return null;
     const body: SloPatch = { actor: role };
     let changed = false;
     if (draft.objective !== baseline.objective) {
@@ -391,7 +498,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
   async function apply() {
     if (!patch) return;
     setSaving(true);
-    const res = await api.putSlo(patch, scenario);
+    const res = await api.putSlo(patch, scenario, reading);
     setSaving(false);
     if (!res.ok) {
       onError("SLO update rejected", describeError(res.error));
@@ -404,19 +511,51 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
     onRecomputed(res.data.recomputed_incidents);
   }
 
+  async function openExport(format: SloExportFormat) {
+    setExportFormat(format);
+    setExportText(null);
+    const res = await api.sloExport(format);
+    if (!res.ok) {
+      setExportFormat(null);
+      onError(`SLO export (${format}) failed`, describeError(res.error));
+      return;
+    }
+    setExportText(res.data);
+  }
+
   const objectiveOptions = Array.from(new Set([...OBJECTIVE_PRESETS, ...(draft ? [draft.objective] : [])])).sort(
     (a, b) => b - a,
   );
 
   return (
     <Card>
+      <CopyTextSheet
+        open={exportFormat !== null}
+        onOpenChange={(open) => {
+          if (!open) setExportFormat(null);
+        }}
+        title={exportFormat === "prometheus" ? "Prometheus rules" : "OpenSLO"}
+        description={`GET /slo/export?format=${exportFormat ?? "openslo"} · generated from the live config/slo.yaml`}
+        text={exportText}
+        copyLabel="Copy YAML"
+      />
       <CardHeader>
         <CardTitle>Live SLO config</CardTitle>
+        <CardAction className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={() => void openExport("openslo")}>
+            <FileDown className="size-4" aria-hidden />
+            Export OpenSLO
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => void openExport("prometheus")}>
+            <FileDown className="size-4" aria-hidden />
+            Export Prometheus
+          </Button>
+        </CardAction>
         <CardDescription>
           {view ? (
             <>
               Source <span className="font-mono">{view.source}</span> · service{" "}
-              <span className="font-mono">{service}</span> · changes recompute every incident without re-ingest.
+              <span className="font-mono">{service ?? "none configured"}</span> · changes recompute every incident without re-ingest.
             </>
           ) : (
             "Loading config/slo.yaml…"
@@ -431,10 +570,20 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
           </Alert>
         )}
 
+        {view && !draft && (
+          <Alert>
+            <AlertTitle>No SLO configured</AlertTitle>
+            <AlertDescription>
+              config/slo.yaml has no SLO for <span className="font-mono">{incident.service}</span> or any other
+              service. Add one there; the editor shows no default objective.
+            </AlertDescription>
+          </Alert>
+        )}
+
         {draft && view && (
           <>
             <div className="grid gap-4 md:grid-cols-3">
-              <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+              <label className="flex flex-col gap-2 text-xs text-muted-foreground">
                 Objective ({service})
                 <Select
                   value={String(draft.objective)}
@@ -453,7 +602,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
                 </Select>
               </label>
 
-              <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+              <label className="flex flex-col gap-2 text-xs text-muted-foreground">
                 History assumption
                 <Select
                   value={draft.history}
@@ -469,7 +618,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
                 </Select>
               </label>
 
-              <div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+              <div className="flex flex-col gap-2 text-xs text-muted-foreground">
                 Exclusions
                 <div className="flex flex-col gap-2">
                   {view.config.exclusions.map((e) => (
@@ -502,7 +651,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
               {patch && (
                 <code className="truncate text-xs text-muted-foreground">PUT /slo {JSON.stringify(patch)}</code>
               )}
-              {!patch && lastApplied && <span className="text-xs text-emerald-300">{lastApplied}</span>}
+              {!patch && lastApplied && <span className="text-xs text-leaf">{lastApplied}</span>}
             </div>
           </>
         )}

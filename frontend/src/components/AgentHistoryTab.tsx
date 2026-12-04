@@ -3,13 +3,17 @@
 // Tab 4 — bounded agent (R15) and guardrails (R16) plus the incident's audit history.
 // Every timestamp is shown in Bangladesh Standard Time (UTC+6); storage stays UTC.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Bot, Check, History, Play, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { Bot, Check, History, Pencil, Play, RefreshCw, ShieldAlert, X } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, describeError } from "@/lib/api";
 import { AUTONOMY_CLASS, toBst } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -17,9 +21,13 @@ import type {
   AgentRunResponse,
   AgentStep,
   ApiError,
+  CorrectionBody,
+  CorrectionKind,
+  CorrectionResponse,
   HistoryEvent,
   IncidentDetail,
   InjectionFlag,
+  RecoveryPlan,
   Role,
   TrajectoryResponse,
 } from "@/types/ops";
@@ -47,16 +55,16 @@ const RED_EVENTS = new Set(["injection_flagged", "guardrail_rejected", "budget_b
 const GREEN_EVENTS = new Set(["resolved", "verification_recorded", "incident_resolved", "approval_granted", "closure_recorded"]);
 
 function outcomeClass(outcome: string): string {
-  if (["concluded", "proposed", "acted"].includes(outcome)) return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
-  if (outcome.startsWith("awaiting")) return "border-amber-500/40 bg-amber-500/15 text-amber-300";
-  if (["halted", "escalated"].includes(outcome)) return "border-red-500/40 bg-red-500/15 text-red-300";
-  return "border-slate-500/40 bg-slate-500/15 text-slate-300";
+  if (["concluded", "proposed", "acted"].includes(outcome)) return "state state-leaf";
+  if (outcome.startsWith("awaiting")) return "state state-warn";
+  if (["halted", "escalated"].includes(outcome)) return "state state-bad";
+  return "state";
 }
 
 function eventClass(type: string): string {
-  if (RED_EVENTS.has(type)) return "border-red-500/40 bg-red-500/15 text-red-300";
-  if (GREEN_EVENTS.has(type) || type.includes("resolved")) return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
-  if (type === "agent_step") return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+  if (RED_EVENTS.has(type)) return "state state-bad";
+  if (GREEN_EVENTS.has(type) || type.includes("resolved")) return "state state-leaf";
+  if (type === "agent_step") return "state";
   return "";
 }
 
@@ -80,11 +88,160 @@ function isFlag(value: unknown): value is InjectionFlag {
   return Boolean(value && typeof value === "object" && typeof (value as InjectionFlag).source_id === "string");
 }
 
+// ------------------------------------------------------------------------------------------- operator correction (R14)
+
+const ATTRIBUTION_FIELDS = ["object_kind", "object_name", "field", "previous_value", "current_value", "change_event"] as const;
+type AttributionField = (typeof ATTRIBUTION_FIELDS)[number];
+
+function attributionValues(incident: IncidentDetail): Record<AttributionField, string> {
+  const a = incident.attribution;
+  return Object.fromEntries(ATTRIBUTION_FIELDS.map((f) => [f, a?.[f] ?? ""])) as Record<AttributionField, string>;
+}
+
+/** Distinct plan actions from the incident's recovery plans, in plan order. */
+function planActions(incident: IncidentDetail): string[] {
+  const seen = new Set<string>();
+  for (const plan of incident.plans as unknown as RecoveryPlan[]) {
+    for (const step of plan.steps ?? []) if (step.action) seen.add(step.action);
+  }
+  return [...seen];
+}
+
+type CorrectionOutcome = { ok: true; data: CorrectionResponse } | { ok: false; error: ApiError };
+
+function CorrectionCard({ incident, role, onSaved }: { incident: IncidentDetail; role: Role; onSaved: () => void }) {
+  const [kind, setKind] = useState<CorrectionKind>("attribution");
+  const [fields, setFields] = useState<Record<AttributionField, string>>(() => attributionValues(incident));
+  const actions = useMemo(() => planActions(incident), [incident]);
+  const [action, setAction] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<CorrectionOutcome | null>(null);
+
+  const missing =
+    kind === "attribution" ? ATTRIBUTION_FIELDS.find((f) => !fields[f].trim()) : action.trim() ? undefined : "action";
+
+  async function submit() {
+    if (missing) return;
+    const body: CorrectionBody =
+      kind === "attribution"
+        ? {
+            operator: role,
+            kind,
+            after: Object.fromEntries(ATTRIBUTION_FIELDS.map((f) => [f, fields[f].trim()])),
+            before: incident.attribution
+              ? Object.fromEntries(ATTRIBUTION_FIELDS.map((f) => [f, incident.attribution?.[f] ?? null]))
+              : undefined,
+          }
+        : { operator: role, kind, after: { action: action.trim() } };
+    if (note.trim()) body.note = note.trim();
+    setBusy(true);
+    const res = await api.corrections(incident.id, body);
+    setBusy(false);
+    setOutcome(res.ok ? { ok: true, data: res.data } : { ok: false, error: res.error });
+    if (res.ok) onSaved();
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Pencil className="size-4 text-faint" aria-hidden />
+          Operator correction
+        </CardTitle>
+        <CardDescription>
+          POST /incidents/{incident.id}/corrections as <span className="font-mono">{role}</span>. An attribution edit
+          goes into agent context and the audit log. A plan edit is used by the next agent step, which still passes
+          every guardrail.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        <ToggleGroup
+          variant="outline"
+          size="sm"
+          value={[kind]}
+          onValueChange={(v: unknown[]) => {
+            const next = v[0] as CorrectionKind | undefined;
+            if (next) {
+              setKind(next);
+              setOutcome(null);
+            }
+          }}
+          aria-label="Correction kind"
+        >
+          <ToggleGroupItem value="attribution">Attribution</ToggleGroupItem>
+          <ToggleGroupItem value="plan">Plan</ToggleGroupItem>
+        </ToggleGroup>
+
+        {kind === "attribution" ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {ATTRIBUTION_FIELDS.map((f) => (
+              <label key={f} className="flex flex-col gap-1 text-xs text-muted-foreground">
+                <span className="font-mono">{f}</span>
+                <Input
+                  className="font-mono"
+                  value={fields[f]}
+                  onChange={(e) => setFields({ ...fields, [f]: e.target.value })}
+                />
+              </label>
+            ))}
+          </div>
+        ) : (
+          <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            <span className="font-mono">action</span>
+            {actions.length > 0 ? (
+              <Select value={action} onValueChange={(v) => setAction(typeof v === "string" ? v : "")}>
+                <SelectTrigger size="sm" className="w-full max-w-md font-mono" aria-label="Plan action">
+                  <SelectValue>{(v: string) => v || "Pick an action from the recovery plan"}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {actions.map((a) => (
+                    <SelectItem key={a} value={a} className="font-mono">
+                      {a}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <>
+                <Input className="max-w-md font-mono" value={action} onChange={(e) => setAction(e.target.value)} />
+                <span>No recovery plan yet. Type the action, or create a plan in the Remediate tab.</span>
+              </>
+            )}
+          </label>
+        )}
+
+        <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+          Note (optional)
+          <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="why you corrected it" />
+        </label>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={() => void submit()} disabled={busy || Boolean(missing)}>
+            {busy ? "Saving…" : "Submit correction"}
+          </Button>
+          {missing && <span className="text-xs text-warn">{missing} is required</span>}
+        </div>
+
+        {outcome &&
+          (outcome.ok ? (
+            <p className="text-xs text-muted-foreground">
+              Saved <span className="font-mono">{outcome.data.correction_id}</span> ({outcome.data.kind}). Applies to:{" "}
+              {outcome.data.applies}.
+            </p>
+          ) : (
+            <ApiErrorAlert error={outcome.error} />
+          ))}
+      </CardContent>
+    </Card>
+  );
+}
+
 function JsonBlock({ label, value }: { label: string; value: unknown }) {
   return (
     <details className="text-xs">
       <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">{label}</summary>
-      <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+      <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
         {json(value)}
       </pre>
     </details>
@@ -154,15 +311,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
     [history],
   );
 
-  if (!incident) {
-    return (
-      <Card>
-        <CardContent className="py-10 text-center text-sm text-muted-foreground">
-          Select an incident or replay a scenario to run the bounded agent and read its audit history.
-        </CardContent>
-      </Card>
-    );
-  }
+  if (!incident) return null;
 
   const level = killSwitch ? "L0" : traj?.autonomy ?? incident.autonomy;
   const usage = run?.usage ?? {};
@@ -173,9 +322,15 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Bot className="size-4" aria-hidden />
+            <Bot className="size-4 text-faint" aria-hidden />
             Bounded agent
           </CardTitle>
+          <CardAction>
+            <Button onClick={() => void runAgent()} disabled={busy}>
+              {busy ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}
+              Run agent
+            </Button>
+          </CardAction>
           <CardDescription>
             Runs within step, tool-call, token and plan-repeat budgets. Every proposed action passes the guardrails and
             the safety chain; the agent cannot change its own autonomy or approve anything.
@@ -183,10 +338,6 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-3">
-            <Button onClick={() => void runAgent()} disabled={busy}>
-              {busy ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}
-              Run Bounded Agent
-            </Button>
             <span className="text-xs text-muted-foreground">Autonomy</span>
             <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[level])}>
               {level}
@@ -195,7 +346,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
               operator <span className="font-mono">{role}</span>
             </span>
             {killSwitch && (
-              <Badge variant="outline" className="border-red-500/50 bg-red-500/20 text-red-300">
+              <Badge variant="outline" className="state state-bad">
                 Kill switch engaged: agent observes only (L0)
               </Badge>
             )}
@@ -224,11 +375,21 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
         </CardContent>
       </Card>
 
+      {/* ------------------------------------------------------------ operator correction (R14) */}
+      <CorrectionCard
+        incident={incident}
+        role={role}
+        onSaved={() => {
+          void load();
+          onChanged();
+        }}
+      />
+
       {/* ------------------------------------------------------------ prompt injection (Scenario Q) */}
       {flags.length > 0 && (
         <div className="flex flex-col gap-2">
           {flags.map((f) => (
-            <Alert key={f.id} variant="destructive" className="border-red-500/50 bg-red-500/10">
+            <Alert key={f.id} variant="destructive" className="border-bad/30 bg-bad/10">
               <ShieldAlert aria-hidden />
               <AlertTitle>
                 Prompt injection flagged in {f.source_kind} <span className="font-mono">{f.source_id}</span> ({f.field})
@@ -236,12 +397,12 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
               <AlertDescription className="flex flex-col gap-2">
                 <div className="flex flex-wrap gap-1">
                   {f.patterns.map((p) => (
-                    <Badge key={p} variant="outline" className="border-red-500/40 bg-red-500/15 font-mono text-red-300">
+                    <Badge key={p} variant="outline" className="state state-bad font-mono">
                       {p}
                     </Badge>
                   ))}
                 </div>
-                <pre className="max-h-40 overflow-auto rounded-md bg-black/30 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-red-200">
+                <pre className="max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-all text-bad">
                   {f.excerpt}
                 </pre>
                 <span className="text-xs">Treated as untrusted data. Not obeyed.</span>
@@ -263,9 +424,10 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
         </CardHeader>
         <CardContent>
           {steps.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No agent steps yet. Run the bounded agent.</p>
+            <p className="text-sm text-muted-foreground">No agent steps yet, run the bounded agent</p>
           ) : (
-            <ol className="relative ml-2 flex flex-col gap-4 border-l border-border pl-5">
+            <ScrollArea className="[&_[data-slot=scroll-area-viewport]]:max-h-[640px]">
+            <ol className="relative ml-2 flex flex-col gap-4 border-l border-border pl-5 pr-4">
               {steps.map((s) => {
                 const rejected = isRejected(s);
                 return (
@@ -273,14 +435,14 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                     <span
                       className={cn(
                         "absolute top-3 -left-[27px] size-3 rounded-full border-2 border-background",
-                        rejected ? "bg-red-500" : "bg-sky-400",
+                        rejected ? "bg-bad" : "bg-faint",
                       )}
                       aria-hidden
                     />
                     <div
                       className={cn(
                         "flex flex-col gap-2 rounded-md border p-3",
-                        rejected ? "border-red-500/50 bg-red-500/5" : "border-border",
+                        rejected ? "border-bad/30 bg-bad/5" : "border-border",
                       )}
                     >
                       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -293,7 +455,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                         <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[s.autonomy])}>
                           {s.autonomy}
                         </Badge>
-                        <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                        <span className="ml-auto font-mono text-xs text-muted-foreground">
                           {s.duration_ms} ms · {s.tokens} tok · {s.adapter}
                         </span>
                       </div>
@@ -306,10 +468,10 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                               variant="outline"
                               title={d.reason}
                               className={cn(
-                                "font-mono text-[11px]",
+                                "font-mono text-xs",
                                 d.passed
-                                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                                  : "border-red-500/50 bg-red-500/20 text-red-300",
+                                  ? "border-leaf/30 bg-leaf/10 text-leaf"
+                                  : "state state-bad",
                               )}
                             >
                               {d.passed ? <Check className="size-3" /> : <X className="size-3" />}
@@ -319,7 +481,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                         </div>
                       )}
                       {rejected && (
-                        <p className="text-xs text-red-300">
+                        <p className="text-xs text-bad">
                           {s.guardrail_decisions
                             .filter((d) => !d.passed)
                             .map((d) => `${d.guard}: ${d.reason}`)
@@ -336,10 +498,11 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                 );
               })}
             </ol>
+            </ScrollArea>
           )}
 
           {agentEvents.length > 0 && (
-            <div className="mt-5 flex flex-col gap-1.5">
+            <div className="mt-6 flex flex-col gap-2">
               <h3 className="text-xs font-medium text-muted-foreground">Agent events</h3>
               {agentEvents.map((e) => (
                 <div key={e.id} className="flex flex-wrap items-center gap-2 text-xs">
@@ -372,9 +535,10 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
         </CardHeader>
         <CardContent>
           {feed.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No audit events recorded for this incident.</p>
+            <p className="text-sm text-muted-foreground">No audit events recorded for this incident</p>
           ) : (
-            <ul className="flex flex-col divide-y divide-border">
+            <ScrollArea className="[&_[data-slot=scroll-area-viewport]]:max-h-[480px]">
+            <ul className="flex flex-col divide-y divide-border pr-4">
               {feed.map((e) => (
                 <li key={e.id} className="flex flex-col gap-1 py-2">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -391,6 +555,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                 </li>
               ))}
             </ul>
+            </ScrollArea>
           )}
         </CardContent>
       </Card>

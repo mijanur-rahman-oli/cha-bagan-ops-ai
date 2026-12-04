@@ -38,29 +38,49 @@ export function scenarioLetter(ref: string | null | undefined): string | undefin
   return last ? last.toUpperCase() : undefined;
 }
 
+/** "advanced/I" -> "advanced"; the reading the backend used to build the ref (`reading/ID`). */
+export function scenarioReading(ref: string | null | undefined): string | undefined {
+  if (!ref || !ref.includes("/")) return undefined;
+  return ref.split("/")[0] || undefined;
+}
+
+/** True for Part II (72 h counter) incidents. */
+export function isAdvancedRef(ref: string | null | undefined): boolean {
+  return scenarioReading(ref) === "advanced";
+}
+
+// Meaning colours only (see globals.css): bad = SEV-1 / refusal, warn = a human is needed, leaf = healthy.
+// Everything else stays a neutral dot. Classes use the `state` utility: dot + mono label.
+export const TONE = {
+  neutral: "state",
+  leaf: "state state-leaf",
+  warn: "state state-warn",
+  bad: "state state-bad",
+} as const;
+
 export const AUTONOMY_CLASS: Record<string, string> = {
-  L0: "border-slate-500/40 bg-slate-500/15 text-slate-300",
-  L1: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-  L2: "border-sky-500/40 bg-sky-500/15 text-sky-300",
-  L3: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  L0: TONE.neutral,
+  L1: TONE.neutral,
+  L2: TONE.neutral,
+  L3: TONE.neutral,
 };
 
 export const SEVERITY_CLASS: Record<Severity, string> = {
-  "SEV-1": "bg-red-500/15 text-red-300 border-red-500/40",
-  "SEV-2": "bg-amber-500/15 text-amber-300 border-amber-500/40",
-  "SEV-3": "bg-sky-500/15 text-sky-300 border-sky-500/40",
-  UNATTRIBUTED: "bg-slate-500/15 text-slate-300 border-slate-500/40",
+  "SEV-1": TONE.bad,
+  "SEV-2": TONE.warn,
+  "SEV-3": TONE.neutral,
+  UNATTRIBUTED: TONE.neutral,
 };
 
 export const STATUS_CLASS: Record<Status, string> = {
-  DETECTED: "bg-orange-500/15 text-orange-300 border-orange-500/40",
-  ATTRIBUTING: "bg-violet-500/15 text-violet-300 border-violet-500/40",
-  ATTRIBUTED: "bg-indigo-500/15 text-indigo-300 border-indigo-500/40",
-  NEEDS_REVIEW: "bg-yellow-500/15 text-yellow-300 border-yellow-500/40",
-  PLANNING: "bg-cyan-500/15 text-cyan-300 border-cyan-500/40",
-  AWAITING_APPROVAL: "bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/40",
-  EXECUTING: "bg-blue-500/15 text-blue-300 border-blue-500/40",
-  VERIFYING: "bg-teal-500/15 text-teal-300 border-teal-500/40",
-  RESOLVED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/40",
-  ESCALATED: "bg-red-500/15 text-red-300 border-red-500/40",
+  DETECTED: TONE.neutral,
+  ATTRIBUTING: TONE.neutral,
+  ATTRIBUTED: TONE.neutral,
+  NEEDS_REVIEW: TONE.warn,
+  PLANNING: TONE.neutral,
+  AWAITING_APPROVAL: TONE.warn,
+  EXECUTING: TONE.neutral,
+  VERIFYING: TONE.neutral,
+  RESOLVED: TONE.leaf,
+  ESCALATED: TONE.bad,
 };

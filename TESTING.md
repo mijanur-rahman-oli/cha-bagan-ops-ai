@@ -736,3 +736,65 @@ docker compose -f stack/docker-compose.yml start loki   # breaker half-opens aft
 Knobs: `TELEMETRY_FALLBACK=fixture|empty`, `LIVE_TIMEOUT_SECONDS`, `TELEMETRY_OUTAGE_SECONDS` (90),
 `LIVE_BREAKER_FAILURES`, `LIVE_BREAKER_RESET_SECONDS`, `OTEL_SDK_DISABLED=true`. In `config/agent.yaml`
 `platform:`: `own_slo_objective`, `meta_heartbeat_seconds`, `dead_mans_switch_seconds` (applied live).
+
+## Chunk 3E: Section 15 / 19 docs (README, C4, ADRs)
+
+Docs only. No code changed. Not run automatically.
+
+Files: `README.md` (replaced), `docs/C4_ARCHITECTURE.md`, `docs/adr/ADR-001` … `ADR-005`.
+
+1. **Mermaid renders:** open `docs/C4_ARCHITECTURE.md` in the GitHub preview (or paste each block into
+   https://mermaid.live). The `C4Context`, `C4Container` and `flowchart` blocks all draw without a parse error.
+2. **Links:** in the GitHub preview, click every relative link in `README.md` (ADRs, C4, `TESTING.md`, `docs/API.md`)
+   and the ADR cross-links in `docs/C4_ARCHITECTURE.md`. None returns 404.
+3. **Claims match tests:**
+   - `python -m pytest backend/tests -q`: 94 passed (memory store).
+   - With `DATABASE_URL` set to Neon: `python -m pytest backend/tests/test_postgres_persistence.py -v`, 6 passed.
+   - Every test name cited in the ADRs exists: `Select-String -Path backend/tests/*.py -Pattern "def test_"`.
+4. **Startup commands:** run README §3 a), b) and c) once each, exactly as written.
+   - a) `/health` returns 200.
+   - b) `X-Instance-Id` alternates through `:8080`.
+   - c) `/platform/observability` shows `telemetry_adapter: live`.
+5. **No secrets:** `git grep -nE "(AIza|gsk_|sk-or-|npg_)[A-Za-z0-9]"` returns nothing. `.env` is not tracked
+   (`git ls-files .env` is empty).
+6. **Follow-up (not done here):** `.env.example` still lists the old `LLM_*` lines, which `wiring.py` does not read.
+   README §2 documents the variables the code really uses.
+
+## Frontend Wave 3 sync: manual checks (not run automatically)
+
+Setup (PowerShell, three terminals):
+
+```powershell
+python -m uvicorn backend.api.main:app --port 8001
+python -m backend.worker.main                     # optional: without it `worker_stalled_or_queue_aged` can fire
+cd frontend; Copy-Item .env.example .env.local; npm run dev   # PORT=5173 matches the API CORS origin
+```
+
+1. **API URL default.** Delete the `NEXT_PUBLIC_API_URL` line from `frontend/.env.local` and restart `npm run dev`. Open http://localhost:5173/console. Requests still go to `http://127.0.0.1:8001` (DevTools > Network).
+2. **Load balancer switch.** Set `NEXT_PUBLIC_API_URL=http://127.0.0.1:8080` in `.env.local` and restart. Run nginx and `api-1`/`api-2`. The header instance badge changes between `api-1` and `api-2` across 10 s polls.
+3. **Part I scenarios.** In the sidebar, run each of A–H from "Replay scenario · Part I". Each one opens its incident, as before.
+4. **Part II scenarios.** Run each of I–Q from "Part II · 72 h counters" (`POST /scenarios/{id}/run?reading=advanced`).
+   - The incident ref reads `advanced/<X>`.
+   - The Observe tab shows the "Part II SLI · 72 h counters" card: availability windows, latency SLI, per-merchant rows (`M-1007` highlighted when hidden in the aggregate), and scrape gaps where the scenario has them.
+   - The Live SLO config card loads without an error. Before this fix it was called without `reading`.
+5. **SLO export.** In Observe > Live SLO config, click "Export OpenSLO" and "Export Prometheus". A side sheet shows the YAML, and "Copy YAML" copies it. Edit `config/slo.yaml`, then export again: the change shows up.
+6. **Platform health.** Click "Platform" in the header. Check:
+   - `instance_id`, `db` up, `worker_alive`, `queue_depth`, `platform_sli`, `dead_mans_switch_ok`, `telemetry_adapter`.
+   - The three 14B alerts: `slo_page_burn`, `worker_stalled_or_queue_aged`, `self_heal_reverted_action`, each with a firing/cleared badge.
+   - Stop the worker for longer than `worker_stale_seconds`. `worker_stalled_or_queue_aged` should change to firing, and the trigger shows a red count.
+7. **Degraded banner.** Use `TELEMETRY_ADAPTER=live` and stop Loki or Tempo. A yellow `DEGRADED (read-only): ...` strip appears under the header.
+8. **Learn & PIR tab.**
+   - Calibration shows `—` with `0 / 0` until a verdict exists. Record one, then click Refresh. `attribution_precision` becomes 100.0% (1 / 1):
+     ```powershell
+     '{"operator":"sre-oncall","kind":"verdict","after":{"verdict":"correct"}}' | curl.exe -X POST http://localhost:8001/incidents/INC-001/corrections -H "Content-Type: application/json" --data-binary "@-"
+     ```
+   - Click "Generate PIR" to render a summary. "Copy Markdown" copies the text from `GET /incidents/{id}/pir?format=markdown`. "Preview" shows the same text.
+   - Telemetry quality gaps: pick scenarios I–Q. The status badge and the gap rows match `curl.exe "http://localhost:8001/platform/telemetry/quality?scenario_id=I&reading=advanced"`.
+9. **Reset demo.** In the sidebar footer, click "Reset demo" and confirm. The incident list empties, the open incident closes, and an info notice names the storage.
+10. **Lint** (optional, manual): `cd frontend; npm run lint`.
+
+### Console sidebar layout (manual)
+1. `cd frontend; npm run dev`, open http://localhost:5173/console, run all of A–H and I–Q (17+ incidents).
+2. Scrolling inside the Incidents list moves only the list. The Part I / Part II replay rows and the footer (Acting as, Autonomy cap, Reset demo) stay visible and never overlap the list.
+3. Reduce the browser height to ~700 px: the list shrinks and scrolls; the controls stay pinned.
+4. Collapse/expand the sidebar and check a mobile width (sheet sidebar): no overlap.

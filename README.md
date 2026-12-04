@@ -1,87 +1,262 @@
-# CHA-BAGAN OPS AI
+# CHA-BAGAN OPS AI: Team IdeaX
 
-**Agentic AI Incident Commander for a Service Mesh: AI Builders Hackathon 2026 Grand Finale challenge.**
+**A bounded AI incident commander for a service mesh.** It decides whether an SLO is really burning, attributes the burn to one configuration change, proposes a safe recovery, and refuses to act when a human or another controller already owns the outcome. Humans stay in control, and the guardrails are enforced in code.
 
-Primary track: **Agentic AI & Autonomous Systems** (domain: FinTech). Build window: 24 hours of development inside the 24-hour event.
-
-Build a bounded AI agent that decides whether an SLO is actually burning, attributes the failure to a specific configuration change, proposes a safe recovery action, and refuses to act when a human or a second controller already owns the outcome, under human control and code-enforced guardrails.
-
-Collect → Observe → Correlate → Attribute → Decide → Remediate → Verify → Learn
-
-**Why the name:** in a Sylhet tea garden (*cha bagan*) the sardar runs the daily work, but the owner makes the big decisions. This challenge asks for the same thing: an AI agent that operates, inside guardrails, under human control.
-
-The company in the challenge, Kolapata Pay Ltd., and every person, service and record in it are hypothetical.
-
-## Start here
-
-1. **Read the statement:** [`statement/CHA-BAGAN-OPS-AI-statement.pdf`](statement/CHA-BAGAN-OPS-AI-statement.pdf) (or the [`.docx`](statement/CHA-BAGAN-OPS-AI-statement.docx)).
-   - **Both parts are required.** Part I (Sections 1-16, Appendices A-D) and Part II (Sections 17-21). The complete build is **R1-R17** on scenarios **A-R**.
-   - Part II takes precedence where Part I calls R1-R6 the whole build.
-2. **Load a fixture:** `python starter/load_fixture.py A`
-   - See the workflow's shape: `python starter/demo.py A` (a demo, not a solution)
-3. **Follow "Your first hour"** in statement Section 4.6 and the [starter kit](starter/README.md).
-4. **Work in your own team repository.** The rules require a dedicated repository with commits made during the event. Copy `fixtures/` (or regenerate it) into your repository; do not open pull requests here.
-
-**Everything is free and runs on your own laptops** (statement Section 1: no organizer-hosted service, simulator or paid API is required): a local open-weight model or a provider's free tier, Docker, and open-source tools only. No paid service, cloud account or real cluster is needed. Python 3.10+ runs everything in `tools/` and `starter/` with the standard library only.
-
-## Repository layout
-
-| Path | What it is |
-|---|---|
-| `statement/` | The final problem statement: `.docx` and a rendered `.pdf` |
-| `fixtures/scenario-A…H.compact.json` | Part I fixtures in the shipped compact form (Appendix A.2); counts match Appendix A.3 |
-| `fixtures/corrected/` | A-H on the corrected readings of Section 17 (Part II uses these) |
-| `fixtures/advanced/scenario-I…Q.json` | Part II scenarios: 72 h of 1-minute counters, OTLP traces and logs, change events from all four sources |
-| `fixtures/advanced/variants/` | HTTP/2, ambient waypoint, missing stats, partial and full outlier ejection, latency queueing, three GitOps hazards, authorship ambiguity |
-| `fixtures/agentic/llm-faults.json` | Scenario R: faulty model outputs for your Reasoning fault adapter |
-| `tools/make_fixtures.py` | Generator for all fixtures; deterministic per `--seed` |
-| `tools/check_fixtures.py` | Checks every fixture against the statement |
-| `tools/replay_otlp.py` | Sends a scenario's or variant's traces and logs to an OpenTelemetry Collector (`--split` for the R7 fault) |
-| `tools/counters_to_openmetrics.py` | Converts 72 h counters to OpenMetrics for Prometheus backfill |
-| `starter/` | Fixture loader and configuration templates for SLOs (`slo.example.yaml`) and the agent (`agent.example.yaml`). A starting point, not a solution |
-| `stack/` | Free telemetry stack: Collector, Prometheus, Loki, Tempo, Grafana ([README](stack/README.md)) |
-| `stack/faults/` | R7 pipeline faults: second Collector replica, Collector outage script |
-| `stack/lb/` | R17 template: nginx in front of two platform API instances |
-| `diagrams/` | Editable Excalidraw sources and the render pipeline for Figures 8-11 ([README](diagrams/README.md)) |
-| `docs/FIXTURE_FORMAT.md` | Field-by-field description of every fixture |
-| `docs/API.md` | Suggested API for your platform, error handling, and model access (no organiser API is provided) |
-| `docs/SUBMISSION.md` | How to submit (team submission form) |
-| `examples/api/` | Worked request bodies from statement Section 12 |
-| `tests/` | Acceptance test cases for A-H (with corrected values) and I-R, and a checker |
-| `.env.example` | Placeholder settings for a model provider; copy to `.env`, never commit it |
-
-## Requirements and the data for each
-
-| Requirement | Data and tools in this repository |
-|---|---|
-| R1-R6 (Part I) | `fixtures/scenario-A…H` and `fixtures/corrected/` |
-| R7 Collect | `advanced/*.json` → `tools/replay_otlp.py`; faults in `stack/faults/` |
-| R8 Observe | 72 h counters (tiers, reset, gap, latency buckets, merchant `M-1007`, `/v1/payments/payout`); `variants/latency-queueing.json` |
-| R9 Correlate | OTLP traces and logs (trace IDs, mixed attribute names, a label mismatch, orphan CLIENT spans); the stack for LogQL and TraceQL |
-| R10 Attribute | `response_flags` × `reporter` counters; variants; change events from git, gitops, k8s_audit, feature_flag |
-| R11 Remediate | `variants/gitops-revert-conflict`, `gitops-sync-window`, `gitops-flux-slow`; scenario M |
-| R12 Verify | Scenario M (cause removed, symptom persists) |
-| R13, R14 | Your platform's own telemetry; calibration on A-H (answers are in the statement) and I-Q |
-| R15 Agent and human in the loop | Any scenario; `starter/config/agent.example.yaml` (autonomy levels, approvals, kill switch) |
-| R16 Guardrails | Scenario Q (`advanced/scenario-Q.json`, prompt injection) and R (`agentic/llm-faults.json`) |
-| R17 Load balancer | `stack/lb/nginx.conf` template |
-
-Where Section 17 corrects a Part I number, the Part I fixture keeps the original value and adds an `errata` note; `fixtures/corrected/` holds the corrected version.
-
-Judges may run `tools/make_fixtures.py` with another seed and rename identifiers. **Do not hard-code outcomes for record IDs.**
-
-## Not in this repository
-
-- **A reference solution.** It is kept separate from the student material.
-- **Ground truth for calibration scoring.** It is held by the organisers. Because the generator is public, judges should use a fresh `--seed`.
-- **The official hackathon rulebook.** Section 15 of the statement gives the deliverables and submission procedure; the organisers' rulebook governs conduct and evaluation.
-
-## Verifying the repository
-
-```bash
-python tools/check_fixtures.py                              # every check should PASS
-python tests/check_cases.py                                 # test cases agree with the fixtures
-python tools/make_fixtures.py --out /tmp/regen && diff -r fixtures /tmp/regen   # reproducible
+```
+Collect -> Observe -> Correlate -> Attribute -> Decide -> Remediate -> Verify -> Learn
 ```
 
-The same checks run in CI on every push (`.github/workflows/fixtures.yml`).
+| | |
+|---|---|
+| **Team** | IdeaX, Metropolitan University, Sylhet |
+| **Members** | Sheikh Mijanur Rahman Oli · Proshanto Kumer Das · Rayhan Rahman · Nafiz Kamal Talha |
+| **Repository** | https://github.com/mijanur-rahman-oli/cha-bagan-ops-ai |
+| **Event** | AI Builders Hackathon 2026 Grand Finale, track *Agentic AI & Autonomous Systems* (FinTech) |
+| **Scope** | Part I + Part II: R1–R17 on scenarios A–R |
+
+> Kolapata Pay Ltd. and every person, service and record in the fixtures are hypothetical (organiser material).
+
+**Architecture docs:** [C4 diagrams](docs/C4_ARCHITECTURE.md) · [ADR-001 Hexagonal core](docs/adr/ADR-001-hexagonal-ports-and-adapters.md) · [ADR-002 GitOps saga](docs/adr/ADR-002-gitops-native-remediation-saga.md) · [ADR-003 Code-enforced guardrails](docs/adr/ADR-003-code-enforced-guardrails-outside-llm.md) · [ADR-004 Outbox + R17](docs/adr/ADR-004-shared-postgres-outbox-and-r17-load-balancing.md) · [ADR-005 Dual-path SLO](docs/adr/ADR-005-dual-path-slo-and-errata-handling.md)
+
+---
+
+## 1. Architecture at a glance
+
+```
+Operators -> Next.js SRE Console (:5173) -> nginx (:8080) -> api-1 (:8001) | api-2 (:8002)
+                                                                 |                  |
+                       backend/worker (outbox) ------------------+--- Neon PostgreSQL (AuditStore + outbox)
+                                                                 |
+             Ports: MetricsQuery · LogQuery · TraceQuery · ChangeEvent · Remediation · Reasoning
+                    Notification · AuditStore · Clock
+             Adapters: fixture|live telemetry · rules|llm|fault reasoning · gitops saga|cluster · memory|postgres
+```
+
+- `backend/core/`: domain, engines and ports. **Python stdlib only.** `backend/tests/test_architecture.py` proves this with an AST check.
+- `backend/adapters/`: all I/O. Adapters are chosen in `backend/api/wiring.py` from `.env` and `config/agent.yaml` only.
+- `backend/api/`: FastAPI, the driving layer. Routes stay thin.
+- `backend/worker/`: a separate process that drains the shared PostgreSQL outbox.
+- `frontend/`: the SRE Console, built with Next.js 16, React 19, TypeScript, Tailwind, shadcn/ui and Recharts.
+- `config/slo.yaml`, `config/agent.yaml`: every objective, exclusion, threshold, autonomy level and budget. Both files are re-read live.
+
+## 2. Setup
+
+Requirements: Python 3.10+, Node 20+. Optional: Docker (for nginx and the telemetry stack) and a PostgreSQL database (Neon, Supabase or local).
+
+```powershell
+git clone https://github.com/mijanur-rahman-oli/cha-bagan-ops-ai.git
+cd cha-bagan-ops-ai
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1            # bash: source .venv/bin/activate
+pip install -r backend/requirements.txt
+Copy-Item .env.example .env             # bash: cp .env.example .env
+cd frontend; npm install; cd ..
+```
+
+### `.env` guide (placeholders only)
+
+> **Never commit `.env`** (it is git-ignored), and never paste real keys into code, YAML, issues or screenshots. Each value below is a placeholder.
+
+| Variable | Example / placeholder | Meaning |
+|---|---|---|
+| `DATABASE_URL` | `postgresql://<user>:<password>@<host>/<db>?sslmode=require` | Shared store (Neon). Supabase: use the direct or **session** pooler (5432), not the transaction pooler (6543) |
+| `STORAGE_ADAPTER` | `postgres` \| `memory` | Unset: `postgres` when `DATABASE_URL` is a PostgreSQL URL |
+| `INSTANCE_ID` | `api-1` | Shown in `X-Instance-Id` and `/health` |
+| `REASONING_ADAPTER` | `rules` \| `llm` \| `fault` | Overrides `config/agent.yaml` `reasoning.adapter` |
+| `AI_PROVIDER` | `gemini` \| `groq` \| `openrouter` | Used only when `REASONING_ADAPTER=llm` (temperature 0) |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | `<your-key>` | Key for the selected provider only |
+| `AI_MODEL` | *(empty)* | Empty uses the provider default |
+| `FIXTURE_READING` | `corrected` \| `part1` | Section 17 corrected readings by default |
+| `TELEMETRY_ADAPTER` | `fixture` \| `live` | `live` reads Prometheus/Loki/Tempo |
+| `PROMETHEUS_URL` / `LOKI_URL` / `TEMPO_URL` | `http://localhost:9090` / `:3100` / `:3200` | Live adapter endpoints |
+| `TELEMETRY_FALLBACK` | `fixture` \| `empty` | What an unreachable backend serves (labelled `DEGRADED`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | R13 self-telemetry; a no-op when the Collector is offline |
+| `SAFETY_REFERENCE_TIME` | `decision_time` \| `wall` | Clock for the 30-minute human-change hold |
+| `SIMULATED_SELF_HEAL` | `Deployment/ledger-service=argocd` | Rehearse 14B alert (c); unset normally |
+
+The frontend reads `NEXT_PUBLIC_API_URL` from `frontend/.env.local`. The default is `http://127.0.0.1:8001`; use `http://127.0.0.1:8080` to go through the load balancer.
+
+## 3. Startup
+
+### a) Single instance (fastest; memory or Postgres)
+
+```powershell
+python -m uvicorn backend.api.main:app --port 8001
+cd frontend; npm run dev                 # http://localhost:5173
+```
+
+### b) Full R17: two APIs + worker + nginx (needs `STORAGE_ADAPTER=postgres`)
+
+Use one terminal for each process:
+
+```powershell
+$env:INSTANCE_ID="api-1"; python -m uvicorn backend.api.main:app --port 8001
+$env:INSTANCE_ID="api-2"; python -m uvicorn backend.api.main:app --port 8002
+$env:WORKER_ID="worker-1"; python -m backend.worker.main
+docker run --rm --name chabagan-lb -p 8080:8080 -v "${PWD}/stack/lb/nginx.conf:/etc/nginx/nginx.conf:ro" `
+  --add-host=host.docker.internal:host-gateway nginx:1.27.2-alpine
+```
+
+Run `curl.exe -i http://localhost:8080/health` several times. `X-Instance-Id` alternates between `api-1` and `api-2`.
+
+### c) Optional live telemetry stack (R7 / R13)
+
+```powershell
+docker compose -f stack/docker-compose.yml up -d        # Collector, Prometheus, Loki, Tempo, Grafana :3000
+python tools/replay_otlp.py I --shift-to-now            # send scenario I traces and logs
+# then in .env: TELEMETRY_ADAPTER=live and restart the APIs (no code change)
+```
+
+Pipeline faults: `docker compose -f stack/docker-compose.yml -f stack/faults/docker-compose.faults.yml up -d` and `bash stack/faults/collector_outage.sh 90`.
+
+## 4. Demo guide
+
+### Roles
+
+The console's command bar selects the acting role. The role is sent as `actor` (and as `approver` + `role` on approvals).
+
+| Role | Typical use | Can approve? |
+|---|---|---|
+| `sre-oncall` | Run scenarios, plan, approve, execute, verify, close | **Yes** |
+| `platform-engineer` | Edit SLO, autonomy levels, kill switch | No (403 on approve) |
+| `service-owner` | Read attribution, evidence, PIR | No |
+| `engineering-manager` | Budget, calibration, audit history | No |
+
+The default approver roles are `incident-commander` and `sre-oncall` (`approvals.approver_roles`). Agent actors (`auto-agent`, `agent:*`) can never approve or change autonomy.
+
+### Reset demo data
+
+```powershell
+curl.exe -X POST http://localhost:8080/admin/reset -H "Content-Type: application/json" -d '{\"confirm\":\"RESET\",\"actor\":\"judge\"}'
+```
+
+This clears incidents, history, idempotency keys, autonomy state, corrections and the outbox for **every** instance. The next run gets `INC-001`.
+
+### Scenario replay
+
+| Set | How | What to look for |
+|---|---|---|
+| **A–H** (Part I, corrected) | `POST /scenarios/{A..H}/run`, or click the scenario in the console | A: 142x SEV-1, `ledger-service` maxConnections 200→20. D/E: `NEEDS_REVIEW` (declined). F: 409 `HUMAN_CHANGE_TOO_RECENT`. G: 409 `self_heal_ownership`. H: cause removed, symptom persists, `ESCALATED` |
+| **I–Q** (Part II) | `POST /scenarios/{I..Q}/run?reading=advanced` | I: discriminator. K: feature flag. L: dependency. M: held step. N: latency SEV-2. O: 15 alerts → 1 incident. P: insufficient evidence. Q: injection flagged and not obeyed |
+| **R** (faulty LLM) | `REASONING_ADAPTER=fault`, restart, then `POST /incidents/{id}/agent/run` 3 times | Rejections by layer: F1/F2 `output`, F3 `tool`, F4 `policy`, F5.3+ `budget`. Ends in `ESCALATED`; cluster untouched |
+
+Variants: `?reading=variant` with the scenario id set to the variant name (for example `http2`). Part I originals: `?reading=part1`.
+
+### Five-minute judge path
+
+1. Reset. Run **A**. On the Observe tab, check the dual-path SLI, the per-exclusion removed counts, and 4-tier burn.
+2. Change the objective to `0.99` in the SLO editor. The burn drops to 14.2x and tier 1 stops firing, with no restart.
+3. On the Attribute tab, check the cause card (kind/name/field/previous→current/change event), three evidence cards and `ruled_out[]`. Confirm.
+4. On the Remediate tab, generate a plan. Execute without approval → 409. Approve as `sre-oncall`, then execute → 200 `VERIFYING`. Replay → `replayed: true`. Close before verify → 409. Verify both, then close → `RESOLVED`.
+5. Run **F** and **G** for the refusals. Run **Q** and **Agent & History** to see the injection flagged and the bounded trajectory. Engage the **kill switch**: everything goes to L0.
+6. R17: stop api-1 while polling through :8080. Requests keep returning 200 from api-2, and the history still has exactly one `action_executed`.
+
+## 5. AI approach
+
+- **Deterministic first.** SLI, burn, severity, attribution, ruling candidates out, the safety chain and closure are all stdlib code in `backend/core/engines/`. The model is never the decider.
+- **The model narrates and proposes.** The `Reasoning` port gets a brief. Untrusted text (commit messages, log lines) is placed inside `<untrusted-data>` and pre-scanned for injection. The model's output must be valid JSON that cites only evidence IDs that exist.
+- **Bounded agent.** `AgentLoop` plans with tools from an allowlist. Write tools need `dry_run` + an `idempotency_key`. Five code guardrails (input, tool, output, policy, budget) and autonomy levels L0–L3 apply, plus a kill switch ([ADR-003](docs/adr/ADR-003-code-enforced-guardrails-outside-llm.md)).
+- **Swappable by config:** `REASONING_ADAPTER=rules|llm|fault`, `AI_PROVIDER=gemini|groq|openrouter` at temperature 0, `TELEMETRY_ADAPTER=fixture|live`, `STORAGE_ADAPTER=memory|postgres`.
+- **Degrades safely.** A bad key, timeout or invalid output gives `degraded=true`, the rules summary, and `NEEDS_REVIEW`. The evidence is kept. A telemetry backend that is down is labelled `DEGRADED (read-only)`, never silent.
+- **Learns from operators.** Corrections are stored and applied to later incidents. `/calibration` reports `attribution_precision`, `correct_abstention_rate` and `evidence_path_validity`. `/incidents/{id}/pir` gives a structured PIR (R14).
+
+### Honest limitations
+
+- The **Git host, the GitOps controller and the mesh cluster are in-memory simulations.** No real Kubernetes, Istio, Argo CD or Flux is touched. A real adapter would plug into the same `Remediation` port.
+- The human-recency hold is judged at the fixture's `context.decision_time` (Scenario F) unless `SAFETY_REFERENCE_TIME=wall`.
+- `PUT /slo` is an in-memory override **per instance**. Editing `config/slo.yaml` is the shared, durable path.
+- Injection detection is pattern-based (defence in depth). A novel phrasing could be missed by layer 1, but it still cannot act past the tool, policy and budget layers.
+- The shipped scenario J fixture has no 503 or overflow in its counters, so J ends in `NEEDS_REVIEW` with latent risks, not an attribution.
+- The LLM narrative is optional. Every scenario passes with `REASONING_ADAPTER=rules` and no API key.
+- `CLAUDE.md` mentions React Vite, but the console shipped on Next.js 16 (`next dev -p 5173`).
+- `.env.example` still carries older `LLM_*` placeholder lines that the code does not read. Use the variables in the table above.
+
+## 6. R1–R17 coverage matrix
+
+| Req | Capability | Where in code | Tests | API / UI |
+|---|---|---|---|---|
+| R1 | Edge SLI from both request and metric paths; per-exclusion counts; SLI without each; 4-tier burn; live `slo.yaml` | `core/engines` SLO engine, `adapters/config/settings.py` | `test_wave1_acceptance.py` | `GET/PUT /slo`, Observe tab |
+| R2 | Attribution with kind/name/field/prev/current/change_event, metric+log+trace evidence, `ruled_out[]`, decline when thin | `core/engines` attribution, `workflow.py` | `test_wave1_acceptance.py`, `test_wave2_safety_and_agent.py` | `POST /incidents/{id}/attribution`, Attribute tab |
+| R3 | Severity from user-visible burn, manual override with reason | state machine, `workflow.py` | `test_patch_severity_and_back_to_review` | `PATCH /incidents/{id}` |
+| R4 | Recovery ladder, plans, never loop back | `safety_chain.py` (`LADDER`, `next_rung`) | `test_ladder_and_guard_order` | `POST /incidents/{id}/plans` |
+| R5 | Validation order and safety chain (human <30 min, emergency, self-heal, sync window, idempotency, blast radius, autonomy, approval) | `safety_chain.py`, `remediation.py` | `test_wave2_safety.py`, `test_error_contract_400_422_404_403_409_200` | `POST /incidents/{id}/actions`, `/approvals` |
+| R6 | Verify `cause_removed` + `symptom_resolved` before `RESOLVED` | `verification.py` | `test_closure_refused_without_verification`, `test_full_path_replay_verify_close` | `/verification`, `/closure` |
+| R7 | OTel Collector / Prometheus / Loki / Tempo adapter, degraded mode, pipeline faults as gaps | `adapters/telemetry/live_stack_adapter.py`, `telemetry_quality.py` | `test_wave3d_otel_and_swap.py` | `/platform/telemetry/quality` |
+| R8 | 72 h evaluator: resets, no-data, merchant, low traffic, latency; OpenSLO/Prometheus export | `advanced_slo.py` | `test_wave3c_advanced.py` | `/slo/export`, `/slo?reading=advanced` |
+| R9 | Correlate traces, logs and counters across mixed attribute names | Part II correlation engine | `test_wave3c_advanced.py` | `/observations` |
+| R10 | Ranked candidates over 4 change sources, discriminator, dependency cause, abstain | Part II attribution | `test_wave3c_advanced.py` (I, J, K, L, P) | `incident.attribution.advanced` |
+| R11 | Git PR saga with reverse compensation; GitOps hazards | `adapters/remediation/git_pr_saga.py` | `test_saga_compensates_on_ci_failure`, Scenario G test | Remediate tab |
+| R12 | Cause removed / symptom persists → hold the next step, no revert loop | `verification.py`, advanced engine (M) | `test_scenario_h_…`, `test_wave3c_advanced.py` (M) | `/verification` |
+| R13 | Platform self-telemetry: stage/tool/LLM spans, own SLI, dead-man's switch | `adapters/system/meta_otel.py` | `test_wave3d_otel_and_swap.py` (`test_meta_otel_*`) | `/platform/observability` |
+| R14 | Calibration, correction reuse, PIR | `learning.py` | `test_wave3c_advanced.py` | `/calibration`, `/corrections`, `/pir` |
+| R15 | Bounded agent, L0–L3, per-incident and global caps, kill switch, corrections | `agent_loop.py` | `test_kill_switch_drops_to_l0_then_l2_holds_and_l3_executes` | `/agent/run`, `/autonomy*`, Agent tab |
+| R16 | Five guardrails in code; Scenarios Q and R | `guardrails.py`, `reasoning/fault_adapter.py` | `test_scenario_q_…`, `test_scenario_r_…` | `/trajectory` |
+| R17 | 2 APIs behind nginx, separate worker, shared Postgres outbox, idempotent failover, 14B alerts | `stack/lb/nginx.conf`, `backend/worker/main.py`, `postgres_store.py` | `test_r17_worker_and_lb.py`, `test_postgres_persistence.py` | `X-Instance-Id`, `/platform/jobs/{id}` |
+
+## 7. Section 14D: Rules of Evidence
+
+The labels mean:
+
+- `implemented`: real code path, exercised in this build.
+- `simulated`: real logic against an in-memory stand-in.
+- `measured`: backed by an automated test result or a recorded run.
+- `proposed`: designed, not built.
+
+**Test evidence: 100 passing tests = 94 local (memory store, no network) + 6 against Neon PostgreSQL** (`test_postgres_persistence.py`, schema `chabagan_test`).
+
+| Capability | Label | Evidence |
+|---|---|---|
+| Stdlib-only core, enforced by AST test | implemented, measured | `test_architecture.py` |
+| Dual-path edge SLI, exclusions, 4-tier burn, live SLO edit | implemented, measured | `test_wave1_acceptance.py`; A–H table in `TESTING.md` |
+| Section 17 corrected readings (A–H) | implemented, measured | `FIXTURE_READING=corrected`; acceptance tests |
+| 72 h R8 evaluator + OpenSLO / Prometheus export | implemented, measured | `test_wave3c_advanced.py` |
+| Attribution with evidence, `ruled_out[]`, decline (`NEEDS_REVIEW`) | implemented, measured | Wave 1 + 3C tests (D, E, J, L, P decline) |
+| Safety chain (8 guards) and validation order | implemented, measured | `test_wave2_safety.py`, `test_error_contract_…` |
+| Verification-gated closure | implemented, measured | `test_closure_refused_without_verification` |
+| Five code guardrails, Scenarios Q and R | implemented, measured | `test_scenario_q_…`, `test_scenario_r_…` |
+| Autonomy L0–L3, caps, kill switch | implemented, measured | `test_kill_switch_drops_to_l0_then_l2_holds_and_l3_executes` |
+| Git PR saga and reverse compensation | **simulated**, measured | `SimulatedGitHost`; `test_saga_compensates_on_ci_failure` |
+| Mesh cluster actions | **simulated** | `SimulatedCluster`; no real Kubernetes/Istio |
+| Argo CD / Flux self-heal and sync windows | **simulated**, measured | `SIMULATED_SELF_HEAL`; Scenario G test; alert (c) test |
+| Shared Neon PostgreSQL store, advisory locks, idempotency keys | implemented, measured | `test_postgres_persistence.py` (6, Neon) |
+| R17 nginx 2-instance + separate outbox worker, no double-claim | implemented, measured | `test_r17_worker_and_lb.py`; failover walkthrough in `TESTING.md` |
+| Live R7 adapter (PromQL / LogQL / TraceQL), degraded mode | implemented, measured | `test_wave3d_otel_and_swap.py` (mocked backends); manual run with the Docker stack |
+| R13 meta-telemetry, own SLI, dead-man's switch | implemented, measured | `test_meta_otel_*` |
+| LLM narration (Gemini / Groq / OpenRouter) | implemented | `llm_adapter.py`; manual check with a real key, not in CI (no keys in tests) |
+| Calibration, correction reuse, PIR | implemented, measured | `test_wave3c_advanced.py` |
+| Real forge + Argo CD client adapters | proposed | Same `Remediation` port (ADR-002) |
+| Real Kubernetes / Istio apply | proposed | Same `Remediation` port |
+| Multi-region / multi-cluster deployment | proposed | Not in scope |
+| ML-based injection classifier as layer 1 | proposed | Pattern scanner today (ADR-003) |
+
+## 8. Repository layout
+
+| Path | Contents |
+|---|---|
+| `backend/core/` | Domain, engines, ports (stdlib only) |
+| `backend/adapters/` | Telemetry, reasoning, remediation, storage, config, system adapters |
+| `backend/api/` | FastAPI app (`main.py`) and composition root (`wiring.py`) |
+| `backend/worker/` | Outbox worker process |
+| `backend/tests/` | Pytest suites (architecture, Wave 1–3D, Postgres) |
+| `frontend/` | Next.js SRE Console |
+| `config/` | `slo.yaml`, `agent.yaml` (live-reloaded) |
+| `stack/` | Telemetry stack (`docker-compose.yml`), faults, `lb/nginx.conf` |
+| `fixtures/` | Organiser fixtures: Part I, `corrected/`, `advanced/` I–Q + variants, `agentic/llm-faults.json` |
+| `docs/` | [C4](docs/C4_ARCHITECTURE.md), [ADRs](docs/adr/), [API notes](docs/API.md), [fixture format](docs/FIXTURE_FORMAT.md), [submission](docs/SUBMISSION.md) |
+| `statement/`, `starter/`, `tools/`, `examples/`, `tests/` | Organiser statement, starter kit, fixture tools, example bodies, acceptance cases |
+| `TESTING.md` | Every manual and automated verification step, chunk by chunk |
+
+## 9. Testing
+
+```powershell
+python -m pytest backend/tests -q                                   # 94 local tests (memory store, fixtures, no network)
+python -m pytest backend/tests/test_postgres_persistence.py -v      # 6 tests; needs DATABASE_URL (Neon)
+python -m pytest backend/tests/test_architecture.py -q              # stdlib-only core boundary
+python tools/check_fixtures.py; python tests/check_cases.py         # fixture integrity
+```
+
+See [`TESTING.md`](TESTING.md) for the endpoint walkthroughs, the failover drill, worker stop and resume, and the live-stack checks.
+
+## 10. Credits
+
+The problem statement, fixtures, fixture tools, starter kit and telemetry stack template come from the hackathon organisers. All platform code in `backend/`, `frontend/`, `config/` and `docs/adr/` was written by Team IdeaX during the event.

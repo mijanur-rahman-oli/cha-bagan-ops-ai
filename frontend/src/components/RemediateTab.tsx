@@ -38,8 +38,8 @@ const RUNGS = ["retry_with_backoff", "refresh", "circuit_break", "fall_back", "r
 const AUTO_RUNG = "auto";
 
 const CHANNEL_CLASS: Record<string, string> = {
-  gitops: "border-violet-500/40 bg-violet-500/15 text-violet-300",
-  cluster: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+  gitops: "state",
+  cluster: "state",
 };
 
 type Entry = { id: number; label: string; res: ApiResult<JsonObject> };
@@ -61,16 +61,7 @@ function approvalsFrom(incident: IncidentDetail): Record<string, { decision: str
 }
 
 export default function RemediateTab({ incident, role, onChanged, onError }: RemediateTabProps) {
-  if (!incident) {
-    return (
-      <Card>
-        <CardHeader>
-          <CardTitle>No incident selected</CardTitle>
-          <CardDescription>Replay a scenario or pick an incident to plan its recovery.</CardDescription>
-        </CardHeader>
-      </Card>
-    );
-  }
+  if (!incident) return null;
   return <Remediation incident={incident} role={role} onChanged={onChanged} onError={onError} />;
 }
 
@@ -174,7 +165,7 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div className="flex flex-wrap items-end gap-3">
-            <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+            <label className="flex flex-col gap-2 text-xs text-muted-foreground">
               Start rung
               <Select value={startRung} onValueChange={(v) => v && setStartRung(String(v))}>
                 <SelectTrigger className="w-48 font-mono">
@@ -190,7 +181,7 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                 </SelectContent>
               </Select>
             </label>
-            <label className="flex min-w-60 flex-1 flex-col gap-1.5 text-xs text-muted-foreground">
+            <label className="flex min-w-60 flex-1 flex-col gap-2 text-xs text-muted-foreground">
               Note (plan / approval / escalation)
               <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="optional" />
             </label>
@@ -215,8 +206,8 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                       type="button"
                       onClick={() => setSelectedId(s.action_id)}
                       className={cn(
-                        "flex w-full flex-wrap items-center gap-2 rounded-md border border-border p-2.5 text-left transition-colors hover:bg-muted/60",
-                        selected && "border-sky-500/50 bg-muted",
+                        "flex w-full flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-left transition-colors duration-150 ease-out",
+                        selected ? "border-leaf/40 bg-muted" : "border-border hover:bg-muted/60",
                       )}
                       aria-pressed={selected}
                     >
@@ -230,7 +221,7 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                         {s.autonomy}
                       </Badge>
                       {s.needs_approval ? (
-                        <Badge variant="outline" className="border-amber-500/40 bg-amber-500/15 text-amber-300">
+                        <Badge variant="outline" className="state state-warn">
                           <Lock />
                           approval: {s.approver_roles.join(" | ")}
                         </Badge>
@@ -244,8 +235,8 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                           variant="outline"
                           className={
                             a.decision === "approved"
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                              : "border-red-500/40 bg-red-500/15 text-red-300"
+                              ? "state state-leaf"
+                              : "state state-bad"
                           }
                         >
                           {a.decision} by {a.actor}
@@ -255,8 +246,8 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                       <span className="ml-auto font-mono text-xs text-muted-foreground">{s.target}</span>
                       {s.rung === "roll_back" && s.field && (
                         <span className="basis-full pl-7 font-mono text-xs text-muted-foreground">
-                          {s.field}: <span className="text-red-300">{s.from_value}</span> →{" "}
-                          <span className="text-emerald-300">{s.to_value}</span>
+                          {s.field}: <span className="text-bad">{s.from_value}</span> →{" "}
+                          <span className="text-leaf">{s.to_value}</span>
                           {s.revision_id && ` · revert ${s.revision_id}`}
                         </span>
                       )}
@@ -338,7 +329,7 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                 </Button>
               </div>
               {sent[step.action_id] && (
-                <code className="block truncate text-[11px] text-muted-foreground">
+                <code className="block truncate text-xs text-muted-foreground">
                   {JSON.stringify(sent[step.action_id])}
                 </code>
               )}
@@ -385,17 +376,17 @@ function ResultView({ res }: { res: ApiResult<JsonObject> }) {
     <Alert
       className={cn(
         replayed
-          ? "border-sky-500/40 bg-sky-500/10"
+          ? "border-border bg-muted/40"
           : failed
-            ? "border-amber-500/40 bg-amber-500/10"
-            : "border-emerald-500/40 bg-emerald-500/10",
+            ? "border-warn/30 bg-warn/10"
+            : "border-leaf/30 bg-leaf/10",
       )}
     >
       {replayed ? <Repeat /> : <CheckCircle2 />}
       <AlertTitle className="flex flex-wrap items-center gap-2">
         <span className="font-mono">{res.status}</span>
         {replayed ? (
-          <Badge variant="outline" className="border-sky-500/40 text-sky-300">
+          <Badge variant="outline" className="border-border text-muted-foreground">
             replayed: true — side effect not applied again
           </Badge>
         ) : (
@@ -424,7 +415,7 @@ function ResultView({ res }: { res: ApiResult<JsonObject> }) {
           </p>
         )}
         {b.outcome !== undefined && (
-          <pre className="max-h-40 overflow-auto rounded-md bg-background/60 p-2 font-mono text-[11px]">
+          <pre className="max-h-40 overflow-auto rounded-md bg-background/60 p-2 font-mono text-xs">
             {JSON.stringify(b.outcome, null, 2)}
           </pre>
         )}

@@ -1,19 +1,31 @@
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, GitCommitHorizontal, Pencil, XCircle } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { STATUS_CLASS } from "@/lib/format";
-import { cn } from "@/lib/utils";
-import type { ApiError, Attribution, EvidenceItem, IncidentDetail, JsonObject, Role, Status } from "@/types/ops";
+import type {
+  ApiError,
+  Attribution,
+  EvidenceItem,
+  IncidentDetail,
+  JsonObject,
+  ObservationsResponse,
+  RevisionRow,
+  Role,
+  Status,
+} from "@/types/ops";
 
 interface AttributeTabProps {
   incident: IncidentDetail | null;
@@ -43,16 +55,7 @@ function ids(text: string): string[] {
 }
 
 export default function AttributeTab({ incident, role, onChanged, onError }: AttributeTabProps) {
-  if (!incident) {
-    return (
-      <Card>
-        <CardHeader>
-          <CardTitle>No incident selected</CardTitle>
-          <CardDescription>Replay a scenario or pick an incident to review its attributed cause.</CardDescription>
-        </CardHeader>
-      </Card>
-    );
-  }
+  if (!incident) return null;
   const a = incident.attribution;
   if (!a) {
     return (
@@ -81,7 +84,7 @@ export default function AttributeTab({ incident, role, onChanged, onError }: Att
 
 function NeedsReview({ attribution: a, status }: { attribution: Attribution; status: Status }) {
   return (
-    <Alert className="border-amber-500/50 bg-amber-500/10 text-amber-200">
+    <Alert className="border-warn/30 bg-warn/10 text-warn">
       <AlertTriangle />
       <AlertTitle className="flex items-center gap-2">
         NEEDS_REVIEW — attribution declined
@@ -89,7 +92,7 @@ function NeedsReview({ attribution: a, status }: { attribution: Attribution; sta
           {status}
         </Badge>
       </AlertTitle>
-      <AlertDescription className="text-amber-200/90">
+      <AlertDescription className="text-warn">
         <p>The engine would not name a cause on thin evidence. A human must override with a full attribution, or decline.</p>
         {a.missing_evidence.length > 0 && (
           <p className="mt-1">
@@ -124,15 +127,15 @@ function CauseCard({ attribution: a, className }: { attribution: Attribution; cl
             variant="outline"
             className={
               a.decision === "ATTRIBUTED"
-                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
-                : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                ? "state"
+                : "state state-warn"
             }
           >
             {a.decision}
           </Badge>
-          <Badge variant="outline">confidence: {a.confidence}</Badge>
+          <Badge variant="outline" className="state">confidence {a.confidence}</Badge>
           {a.is_emergency && (
-            <Badge variant="outline" className="border-red-500/40 bg-red-500/15 text-red-300">
+            <Badge variant="outline" className="state state-bad">
               emergency change
             </Badge>
           )}
@@ -148,28 +151,39 @@ function CauseCard({ attribution: a, className }: { attribution: Attribution; cl
           {a.response_flags ? <> · flags <span className="font-mono">{a.response_flags}</span></> : null}
         </CardDescription>
       </CardHeader>
-      <CardContent>
-        <dl className="divide-y divide-border/60 text-sm">
-          <Row label="object">
-            <span className="font-mono">{named ? `${a.object_kind}/${a.object_name}` : "— (not named)"}</span>
-          </Row>
-          <Row label="field">
-            <span className="font-mono">{a.field ?? "—"}</span>
-          </Row>
-          <Row label="value">
-            <span className="inline-flex flex-wrap items-center gap-2 font-mono">
-              <span className="rounded bg-emerald-500/10 px-1.5 text-emerald-300">{a.previous_value ?? "—"}</span>
-              <ArrowRight className="size-3.5 text-muted-foreground" aria-label="changed to" />
-              <span className="rounded bg-red-500/10 px-1.5 text-red-300">{a.current_value ?? "—"}</span>
-            </span>
-          </Row>
-          <Row label="change_event">
-            <span className="inline-flex items-center gap-1.5 font-mono">
-              <GitCommitHorizontal className="size-3.5 text-muted-foreground" aria-hidden />
+      <CardContent className="flex flex-col gap-4">
+        {named && (
+          // The change ledger: the one config change this incident is pinned on
+          <div className="rounded-lg border border-border bg-muted/40 p-4 font-mono">
+            <div className="text-xs text-faint">
+              {a.object_kind}/{a.object_name} · {a.field ?? "—"}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-lg">
+              <span className="text-leaf">{a.previous_value ?? "—"}</span>
+              <ArrowRight className="size-4 text-faint" aria-label="changed to" />
+              <span className="text-bad">{a.current_value ?? "—"}</span>
+            </div>
+            <div className="mt-2 flex items-center gap-2 text-xs text-faint">
+              <GitCommitHorizontal className="size-4" aria-hidden />
               {a.change_event ?? "—"}
-              {a.revision_id && <span className="text-muted-foreground">({a.revision_id})</span>}
-            </span>
-          </Row>
+              {a.revision_id && <span>({a.revision_id})</span>}
+            </div>
+          </div>
+        )}
+        <dl className="divide-y divide-border/60 text-sm">
+          {!named && (
+            <>
+              <Row label="object">
+                <span className="font-mono">— (not named)</span>
+              </Row>
+              <Row label="field">
+                <span className="font-mono">{a.field ?? "—"}</span>
+              </Row>
+              <Row label="change_event">
+                <span className="font-mono">{a.change_event ?? "—"}</span>
+              </Row>
+            </>
+          )}
           <Row label="author / age">
             <span className="font-mono text-xs">
               {a.change_author ?? "—"}
@@ -200,7 +214,7 @@ function CauseCard({ attribution: a, className }: { attribution: Attribution; cl
             </Row>
           )}
         </dl>
-        {a.narrative && <p className="mt-3 text-xs text-muted-foreground">{a.narrative}</p>}
+        {a.narrative && <p className="text-xs text-muted-foreground">{a.narrative}</p>}
       </CardContent>
     </Card>
   );
@@ -211,11 +225,11 @@ function RuledOutCard({ attribution: a, className }: { attribution: Attribution;
     <Card className={className}>
       <CardHeader>
         <CardTitle>Ruled out ({a.ruled_out.length})</CardTitle>
-        <CardDescription>Candidates considered and rejected, with the evidence that rejected them.</CardDescription>
+        <CardDescription>Candidates considered and rejected, with the evidence that rejected them</CardDescription>
       </CardHeader>
       <CardContent>
         {a.ruled_out.length === 0 ? (
-          <p className="text-xs text-muted-foreground">Nothing ruled out yet.</p>
+          <p className="text-xs text-muted-foreground">Nothing ruled out yet</p>
         ) : (
           <Table>
             <TableHeader>
@@ -231,7 +245,7 @@ function RuledOutCard({ attribution: a, className }: { attribution: Attribution;
                   <TableCell className="whitespace-normal text-xs">
                     {r.reason}
                     {r.evidence.length > 0 && (
-                      <div className="mt-1 font-mono text-[11px] text-muted-foreground">{r.evidence.join(", ")}</div>
+                      <div className="mt-1 font-mono text-xs text-muted-foreground">{r.evidence.join(", ")}</div>
                     )}
                   </TableCell>
                 </TableRow>
@@ -255,22 +269,25 @@ function recordLine(record: JsonObject | undefined): string | null {
 function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records: JsonObject[] }) {
   const byId = useMemo(() => new Map(records.map((r) => [String(r.id ?? ""), r])), [records]);
   return (
-    <div className="grid gap-4 md:grid-cols-3">
+    <Card>
+      <CardHeader>
+        <CardTitle>Linked evidence</CardTitle>
+        <CardAction className="font-mono text-xs text-faint">
+          {EVIDENCE_KINDS.map((k) => `${k} ${evidence.filter((e) => e.kind === k).length}`).join(" · ")}
+        </CardAction>
+      </CardHeader>
+      <CardContent className="grid gap-6 md:grid-cols-3 md:gap-0 md:divide-x md:divide-border">
       {EVIDENCE_KINDS.map((kind) => {
         const items = evidence.filter((e) => e.kind === kind);
         return (
-          <Card key={kind} size="sm" className={cn(items.length === 0 && "border border-dashed border-amber-500/40 ring-0")}>
-            <CardHeader>
-              <CardTitle className="flex items-center justify-between capitalize">
-                {kind} evidence
-                <Badge variant="outline" className="font-mono">
-                  {items.length}
-                </Badge>
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
+          <div key={kind} className="flex min-w-0 flex-col gap-3 md:px-4 md:first:pl-0 md:last:pr-0">
+            <div className="flex items-center justify-between text-sm font-medium capitalize">
+              {kind}
+              <span className="font-mono text-xs font-normal text-faint">{items.length}</span>
+            </div>
+            <div>
               {items.length === 0 ? (
-                <p className="text-xs text-amber-300">No {kind} evidence linked — attribution cannot be confirmed on this.</p>
+                <p className="text-xs text-warn">No {kind} evidence linked — attribution cannot be confirmed on this.</p>
               ) : (
                 <ul className="space-y-2">
                   {items.map((e) => {
@@ -279,26 +296,189 @@ function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records
                       <li key={e.id} className="rounded-md border border-border p-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="truncate font-mono text-xs">{e.id}</span>
-                          <Badge variant="secondary">{e.role}</Badge>
+                          <Badge variant="outline" className="state">{e.role}</Badge>
                         </div>
                         <p className="mt-1 text-xs">{e.summary}</p>
-                        {extra && <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{extra}</p>}
+                        {extra && <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{extra}</p>}
                       </li>
                     );
                   })}
                 </ul>
               )}
-            </CardContent>
-          </Card>
+            </div>
+          </div>
         );
       })}
-    </div>
+      </CardContent>
+    </Card>
   );
 }
 
 // ------------------------------------------------------------------------------------------- operator decision
 
 type Outcome = { ok: true; body: JsonObject } | { ok: false; error: ApiError };
+
+// Evidence and revision pickers: fed by GET /observations and GET /revisions for this incident's scenario.
+
+const OBSERVATION_LIMIT = 200;
+const OBSERVATION_GROUPS = ["metrics", "logs", "spans", "requests"] as const;
+type ObservationGroup = (typeof OBSERVATION_GROUPS)[number];
+
+interface Telemetry {
+  loading: boolean;
+  error: ApiError | null;
+  observations: ObservationsResponse | null;
+  revisions: RevisionRow[];
+}
+
+function useTelemetry(incidentId: string): Telemetry {
+  const [state, setState] = useState<Telemetry>({ loading: true, error: null, observations: null, revisions: [] });
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [obs, rev] = await Promise.all([
+        api.observations({ incident_id: incidentId, kind: "all", limit: OBSERVATION_LIMIT }),
+        api.revisions({ incident_id: incidentId }),
+      ]);
+      if (cancelled) return;
+      setState({
+        loading: false,
+        error: !obs.ok ? obs.error : !rev.ok ? rev.error : null,
+        observations: obs.ok ? obs.data : null,
+        revisions: rev.ok ? rev.data.revisions : [],
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [incidentId]);
+  return state;
+}
+
+/** Short label from whichever known keys the record carries (metric name, log level/message, span status…). */
+function rowLabel(row: JsonObject): string {
+  const parts = RECORD_KEYS.filter((k) => row[k] !== undefined && row[k] !== null && row[k] !== "").map((k) =>
+    String(row[k]),
+  );
+  const text = parts.slice(0, 3).join(" · ");
+  return text.length > 90 ? `${text.slice(0, 89)}…` : text;
+}
+
+function hasInjection(row: JsonObject): boolean {
+  return Array.isArray(row.injection_patterns) && row.injection_patterns.length > 0;
+}
+
+function EvidencePicker({ telemetry, picked, onChange }: {
+  telemetry: Telemetry;
+  picked: Set<string>;
+  onChange: (next: Set<string>) => void;
+}) {
+  if (telemetry.loading) return <Skeleton className="h-20 w-full" />;
+  if (!telemetry.observations) {
+    return telemetry.error ? <ApiErrorAlert error={telemetry.error} /> : null;
+  }
+  const obs = telemetry.observations;
+
+  function toggle(id: string) {
+    const next = new Set(picked);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    onChange(next);
+  }
+
+  return (
+    <div className="flex flex-col gap-1 rounded-lg border border-input p-2">
+      {OBSERVATION_GROUPS.map((group: ObservationGroup) => {
+        const rows = (obs[group] ?? []) as JsonObject[];
+        const total = obs.counts[group] ?? rows.length;
+        if (rows.length === 0) return null;
+        const chosen = rows.filter((r) => picked.has(String(r.id))).length;
+        return (
+          <details key={group}>
+            <summary className="cursor-pointer select-none font-mono hover:text-foreground">
+              {group} {chosen > 0 && <span className="text-leaf">{chosen} picked </span>}
+              <span className="text-faint">
+                ({rows.length}
+                {total > rows.length ? ` of ${total}` : ""})
+              </span>
+            </summary>
+            <ScrollArea className="[&_[data-slot=scroll-area-viewport]]:max-h-48">
+              <ul className="flex flex-col gap-0.5 py-1">
+                {rows.map((r) => {
+                  const id = String(r.id);
+                  return (
+                    <li key={id}>
+                      <label className="flex cursor-pointer items-start gap-2 rounded px-1 py-0.5 hover:bg-muted/50">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={picked.has(id)}
+                          onChange={() => toggle(id)}
+                        />
+                        <span className="font-mono text-foreground">{id}</span>
+                        <span className="min-w-0 flex-1 truncate">{rowLabel(r)}</span>
+                        {hasInjection(r) && (
+                          <Badge variant="outline" className="state state-warn">
+                            untrusted
+                          </Badge>
+                        )}
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            </ScrollArea>
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
+function revisionLabel(r: RevisionRow): string {
+  return `${r.target} · ${r.field}: ${r.previous_value} → ${r.current_value} · ${r.author}`;
+}
+
+function RevisionPicker({ telemetry, onPick }: { telemetry: Telemetry; onPick: (r: RevisionRow) => void }) {
+  const [value, setValue] = useState("");
+  if (telemetry.loading) return <Skeleton className="h-8 w-full" />;
+  if (telemetry.revisions.length === 0) {
+    return telemetry.error ? (
+      <ApiErrorAlert error={telemetry.error} />
+    ) : (
+      <p className="text-xs text-muted-foreground">No revisions recorded for this scenario. Fill the fields by hand.</p>
+    );
+  }
+  const byId = new Map(telemetry.revisions.map((r) => [r.id, r]));
+  return (
+    <Select
+      value={value}
+      onValueChange={(v) => {
+        const r = typeof v === "string" ? byId.get(v) : undefined;
+        if (!r) return;
+        setValue(r.id);
+        onPick(r);
+      }}
+    >
+      <SelectTrigger size="sm" className="w-full font-mono" aria-label="Fill from revision">
+        <SelectValue>
+          {(v: string) => {
+            const r = byId.get(v);
+            return r ? revisionLabel(r) : "Fill from a revision…";
+          }}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        {telemetry.revisions.map((r) => (
+          <SelectItem key={r.id} value={r.id} className="font-mono text-xs">
+            {revisionLabel(r)}
+            {r.injection_patterns.length > 0 ? " · untrusted message" : ""}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
 
 function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
   incident: IncidentDetail;
@@ -310,6 +490,8 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
   const [reason, setReason] = useState("");
   const [ruledOut, setRuledOut] = useState("");
   const [evidence, setEvidence] = useState("");
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const telemetry = useTelemetry(incident.id);
   const [overrideOpen, setOverrideOpen] = useState(a.decision !== "ATTRIBUTED");
   const [fields, setFields] = useState<Record<OverrideField, string>>(() => ({
     object_kind: a.object_kind ?? "",
@@ -329,7 +511,7 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
   async function send(decision: Decision) {
     const body: JsonObject = { actor: role, decision, ruled_out: ruledOutList };
     if (reason.trim()) body.reason = reason.trim();
-    const evidenceIds = ids(evidence);
+    const evidenceIds = [...new Set([...picked, ...ids(evidence)])];
     if (decision !== "decline" && evidenceIds.length) body.evidence = evidenceIds;
     if (decision === "override") {
       for (const f of OVERRIDE_FIELDS) body[f] = fields[f].trim();
@@ -364,11 +546,11 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
         )}
 
         <div className="grid gap-4 md:grid-cols-3">
-          <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
-            Reason <span className="text-[11px]">(required to decline)</span>
+          <label className="flex flex-col gap-2 text-xs text-muted-foreground">
+            Reason <span className="text-xs">(required to decline)</span>
             <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="why this decision" />
           </label>
-          <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+          <label className="flex flex-col gap-2 text-xs text-muted-foreground">
             Ruled out — one per line, <span className="font-mono">candidate: reason</span>
             <textarea
               className={TEXTAREA}
@@ -377,22 +559,41 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
               placeholder={"fx-rates-cache: off-edge, no user-visible errors"}
             />
           </label>
-          <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
-            Extra evidence ids (comma or space separated)
-            <textarea
-              className={TEXTAREA}
-              value={evidence}
-              onChange={(e) => setEvidence(e.target.value)}
-              placeholder="ids from GET /observations"
-            />
-          </label>
+          <div className="flex flex-col gap-2 text-xs text-muted-foreground">
+            <span>
+              Extra evidence <span className="font-mono">({picked.size} picked)</span>
+            </span>
+            <EvidencePicker telemetry={telemetry} picked={picked} onChange={setPicked} />
+            <details>
+              <summary className="cursor-pointer select-none hover:text-foreground">Type ids by hand</summary>
+              <textarea
+                className={`${TEXTAREA} mt-1`}
+                value={evidence}
+                onChange={(e) => setEvidence(e.target.value)}
+                placeholder="comma or space separated ids"
+              />
+            </details>
+          </div>
         </div>
 
         {overrideOpen && (
-          <div className="rounded-lg border border-border p-3">
-            <p className="mb-2 text-xs text-muted-foreground">
+          <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
+            <p className="text-xs text-muted-foreground">
               Override cause — must match a revision from GET /revisions exactly (404/422 otherwise; nothing is substituted).
             </p>
+            <RevisionPicker
+              telemetry={telemetry}
+              onPick={(r) =>
+                setFields({
+                  object_kind: r.object_kind,
+                  object_name: r.object_name,
+                  field: r.field,
+                  previous_value: r.previous_value,
+                  current_value: r.current_value,
+                  change_event: r.commit_sha,
+                })
+              }
+            />
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {OVERRIDE_FIELDS.map((f) => (
                 <label key={f} className="flex flex-col gap-1 text-xs text-muted-foreground">
@@ -436,7 +637,7 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
             </Button>
           )}
           {overrideOpen && (missingField || ruledOutList.length === 0) && (
-            <span className="text-xs text-amber-300">
+            <span className="text-xs text-warn">
               {missingField ? `${missingField} is required` : "override must list at least one ruled-out candidate"}
             </span>
           )}
@@ -452,7 +653,7 @@ function DecisionResult({ body }: { body: JsonObject }) {
   const attribution = body.attribution as JsonObject | null | undefined;
   const replayed = body.replayed === true;
   return (
-    <Alert className={replayed ? "border-sky-500/40 bg-sky-500/10" : "border-emerald-500/40 bg-emerald-500/10"}>
+    <Alert className={replayed ? "border-border bg-muted/40" : "border-leaf/30 bg-leaf/10"}>
       <AlertTitle className="flex flex-wrap items-center gap-2">
         <span className="font-mono">{String(body.decision)}</span>
         {typeof body.status === "string" && (
@@ -461,7 +662,7 @@ function DecisionResult({ body }: { body: JsonObject }) {
           </Badge>
         )}
         {replayed && (
-          <Badge variant="outline" className="border-sky-500/40 text-sky-300">
+          <Badge variant="outline" className="border-border text-muted-foreground">
             replayed: true
           </Badge>
         )}
@@ -473,7 +674,7 @@ function DecisionResult({ body }: { body: JsonObject }) {
             {String(attribution.previous_value)} → {String(attribution.current_value)} @ {String(attribution.change_event)}
           </span>
         ) : (
-          "No attribution on record."
+          "No attribution on record"
         )}
       </AlertDescription>
     </Alert>

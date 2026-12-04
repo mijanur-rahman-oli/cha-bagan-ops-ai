@@ -1,451 +1,298 @@
-"use client";
+// Landing page. Server component: no API calls, so it renders even when the backend is down.
+// Copy comes from README.md; the console lives at /console.
+import Image from "next/image";
+import Link from "next/link";
+import { Activity, ArrowRight } from "lucide-react";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, OctagonX, Play, Power, RefreshCw } from "lucide-react";
-
-import AgentHistoryTab from "@/components/AgentHistoryTab";
-import AttributeTab from "@/components/AttributeTab";
-import ObserveTab from "@/components/ObserveTab";
-import RemediateTab from "@/components/RemediateTab";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { API_BASE, api, describeError } from "@/lib/api";
-import { AUTONOMY_CLASS, SEVERITY_CLASS, STATUS_CLASS, burn } from "@/lib/format";
+import GateChain from "@/components/landing/GateChain";
+import HeroBackdrop, { RIDGE_PATH, RIDGE_VIEWBOX } from "@/components/landing/HeroBackdrop";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import type { AutonomyLevel, AutonomyStatus, IncidentDetail, IncidentSummary, Role, ScenarioId } from "@/types/ops";
 
-const ROLES: Role[] = ["sre-oncall", "platform-engineer", "service-owner", "engineering-manager"];
-const SCENARIOS: ScenarioId[] = ["A", "B", "C", "D", "E", "F", "G", "H"];
-const LEVELS: AutonomyLevel[] = ["L0", "L1", "L2", "L3"];
-const POLL_MS = 10_000;
+// Tea-garden scene behind the hero (frontend/public/landing/). Set to null to fall back to the drawn
+// hills in components/landing/HeroBackdrop.tsx.
+const HERO_IMAGE: string | null = "/landing/hero-tea-valley.png";
 
-type HealthState = { state: "unknown" | "ok" | "down"; instance?: string };
-type Notice = { kind: "error" | "info"; title: string; text: string } | null;
-type LevelScope = "incident" | "global";
+const LOOP = [
+  { step: "Collect", text: "Request observations, metric series, logs, traces and config revisions" },
+  { step: "Observe", text: "Edge SLI from two sources, with what each exclusion removed" },
+  { step: "Correlate", text: "Line up symptoms with the changes that preceded them" },
+  { step: "Attribute", text: "Name the object, field, old and new value, with evidence" },
+  { step: "Decide", text: "Pick a rung on the recovery ladder, lowest that works" },
+  { step: "Remediate", text: "Act only after the safety gate and, where needed, approval" },
+  { step: "Verify", text: "Cause removed and symptom resolved, both, before closing" },
+  { step: "Learn", text: "Operator corrections feed the next agent step" },
+] as const;
 
-export default function ConsolePage() {
-  const [role, setRole] = useState<Role>("sre-oncall");
-  const [health, setHealth] = useState<HealthState>({ state: "unknown" });
-  const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
-  const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [active, setActive] = useState<IncidentDetail | null>(null);
-  const [running, setRunning] = useState<ScenarioId | null>(null);
-  const [killBusy, setKillBusy] = useState(false);
-  const [levelBusy, setLevelBusy] = useState(false);
-  const [levelScope, setLevelScope] = useState<LevelScope>("incident");
-  const [notice, setNotice] = useState<Notice>(null);
-  const activeIdRef = useRef<string | null>(null);
+const LIFECYCLE = [
+  "DETECTED",
+  "ATTRIBUTING",
+  "ATTRIBUTED",
+  "PLANNING",
+  "AWAITING_APPROVAL",
+  "EXECUTING",
+  "VERIFYING",
+  "RESOLVED",
+] as const;
 
-  const showError = useCallback((title: string, text: string) => setNotice({ kind: "error", title, text }), []);
+// Alternate sections: a faint leaf tone at the top fading into the page, instead of a flat fill.
+const BAND = "bg-linear-to-b from-[var(--landing-band)] to-background";
 
-  const loadHealth = useCallback(async () => {
-    const res = await api.health();
-    setHealth(res.ok ? { state: res.data.status === "ok" ? "ok" : "down", instance: res.data.instance } : { state: "down" });
-  }, []);
+const NAV_LINK =
+  "rounded-md px-2 py-1 text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none";
 
-  const loadAutonomy = useCallback(async (incidentId?: string | null) => {
-    const res = await api.autonomy(incidentId ?? undefined);
-    if (res.ok) setAutonomy(res.data);
-  }, []);
-
-  const loadIncidents = useCallback(async () => {
-    const res = await api.incidents();
-    if (res.ok) setIncidents(res.data);
-  }, []);
-
-  const loadIncident = useCallback(
-    async (id: string) => {
-      const res = await api.incident(id);
-      if (!res.ok) {
-        showError(`Could not load ${id}`, describeError(res.error));
-        return;
-      }
-      if (activeIdRef.current === id) setActive(res.data);
-    },
-    [showError],
-  );
-
-  const selectIncident = useCallback(
-    (id: string) => {
-      activeIdRef.current = id;
-      setActiveId(id);
-      void loadIncident(id);
-      void loadAutonomy(id);
-    },
-    [loadIncident, loadAutonomy],
-  );
-
-  // Initial load + polling (health, incident list, autonomy).
-  useEffect(() => {
-    const tick = () => {
-      void loadHealth();
-      void loadIncidents();
-      void loadAutonomy(activeIdRef.current);
-    };
-    tick();
-    const timer = setInterval(tick, POLL_MS);
-    return () => clearInterval(timer);
-  }, [loadHealth, loadIncidents, loadAutonomy]);
-
-  async function runScenario(id: ScenarioId) {
-    setRunning(id);
-    setNotice(null);
-    const res = await api.runScenario(id, role);
-    setRunning(null);
-    if (!res.ok) {
-      showError(`Scenario ${id} failed`, describeError(res.error));
-      return;
-    }
-    await loadIncidents();
-    if (res.data.incident) {
-      activeIdRef.current = res.data.incident.id;
-      setActiveId(res.data.incident.id);
-      setActive(res.data.incident);
-      void loadAutonomy(res.data.incident.id);
-      if (res.data.replayed) {
-        setNotice({ kind: "info", title: `Scenario ${id} replayed`, text: `Existing incident ${res.data.incident.id} reused (idempotent replay).` });
-      }
-    } else {
-      setNotice({ kind: "info", title: `Scenario ${id}: ${res.data.scenario}`, text: res.data.message ?? "no anomaly detected" });
-    }
-  }
-
-  async function toggleKillSwitch(engaged: boolean) {
-    if (engaged && !window.confirm("Engage the kill switch? Every incident drops to L0 (observe only) from the next agent step.")) {
-      return;
-    }
-    setKillBusy(true);
-    const res = await api.setKillSwitch({ operator: role, engaged, reason: `console ${engaged ? "engage" : "release"} by ${role}` });
-    setKillBusy(false);
-    if (!res.ok) showError("Kill switch refused", describeError(res.error));
-    else setNotice({ kind: "info", title: engaged ? "Kill switch engaged" : "Kill switch released", text: res.data.effect });
-    await loadAutonomy(activeIdRef.current);
-    if (activeIdRef.current) void loadIncident(activeIdRef.current);
-  }
-
-  async function setLevel(level: AutonomyLevel) {
-    // "This incident" falls back to the global cap when no incident is selected.
-    const incidentId = levelScope === "incident" ? activeIdRef.current : null;
-    setLevelBusy(true);
-    const res = await api.setAutonomyLevel({
-      operator: role,
-      level,
-      ...(incidentId ? { incident_id: incidentId } : {}),
-      reason: `console change by ${role}`,
-    });
-    setLevelBusy(false);
-    if (!res.ok) {
-      showError("Autonomy change refused", describeError(res.error));
-    } else {
-      const note = typeof res.data.note === "string" ? ` (${res.data.note})` : "";
-      setNotice({
-        kind: "info",
-        title: incidentId ? `Autonomy cap for ${incidentId} set to ${level}` : `Global autonomy cap set to ${level}`,
-        text: `Effective default now ${String(res.data.effective_default ?? "—")}${note}`,
-      });
-    }
-    await loadAutonomy(activeIdRef.current);
-    if (activeIdRef.current) void loadIncident(activeIdRef.current);
-  }
-
-  const handleRecomputed = useCallback(
-    (summaries: IncidentSummary[]) => {
-      if (summaries.length) {
-        setIncidents((prev) => {
-          const byId = new Map(summaries.map((s) => [s.id, s]));
-          return prev.map((p) => byId.get(p.id) ?? p);
-        });
-      }
-      void loadIncidents();
-      if (activeIdRef.current) void loadIncident(activeIdRef.current);
-    },
-    [loadIncidents, loadIncident],
-  );
-
-  // After an operator action (attribution, plan, approval, action, verification, closure): reload everything
-  // that action can change, from the API (status, history, plans, autonomy).
-  const refreshActive = useCallback(() => {
-    void loadIncidents();
-    if (activeIdRef.current) void loadIncident(activeIdRef.current);
-    void loadAutonomy(activeIdRef.current);
-  }, [loadIncidents, loadIncident, loadAutonomy]);
-
-  const killOn = Boolean(autonomy?.kill_switch);
-  const effectiveLevel: string = killOn
-    ? "L0"
-    : active?.autonomy ?? autonomy?.global_cap ?? autonomy?.config_default ?? "—";
-  const scopeIsIncident = levelScope === "incident" && activeId !== null;
-  const currentCap = scopeIsIncident ? autonomy?.incident_cap ?? null : autonomy?.global_cap ?? null;
-
+function SectionTitle({ id, eyebrow, children }: { id?: string; eyebrow: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground">
-      {/* ------------------------------------------------------------ command bar */}
-      {killOn && (
-        <div role="alert" className="bg-red-600 px-5 py-1.5 text-center text-xs font-semibold tracking-wide text-white">
-          KILL SWITCH ENGAGED — every incident is at L0 (observe only). Agent actions are refused.
-        </div>
-      )}
-      <header
-        className={cn(
-          "sticky top-0 z-20 flex flex-wrap items-center gap-4 border-b bg-background/95 px-5 py-3 backdrop-blur",
-          killOn ? "border-red-500/70" : "border-border",
-        )}
-      >
-        <div className="flex items-center gap-2">
-          <Activity className="size-5 text-emerald-400" aria-hidden />
-          <h1 className="text-base font-semibold tracking-tight">
-            CHA-BAGAN OPS AI <span className="text-muted-foreground">— Kolapata Pay</span>
-          </h1>
-        </div>
-
-        <Badge
-          variant="outline"
-          className={cn(
-            health.state === "ok" && "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
-            health.state === "down" && "border-red-500/40 bg-red-500/15 text-red-300",
-          )}
-          title={API_BASE}
-        >
-          <span
-            className={cn(
-              "size-1.5 rounded-full",
-              health.state === "ok" ? "bg-emerald-400" : health.state === "down" ? "bg-red-400" : "bg-slate-400",
-            )}
-          />
-          {health.state === "ok" ? `API ok · ${health.instance ?? ""}` : health.state === "down" ? "API down" : "API …"}
-        </Badge>
-
-        <div className="ml-auto flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-1" role="group" aria-label="Role">
-            {ROLES.map((r) => (
-              <Button key={r} size="sm" variant={r === role ? "default" : "outline"} onClick={() => setRole(r)}>
-                {r}
-              </Button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-1.5">
-            <span className="text-xs text-muted-foreground">Autonomy</span>
-            <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[effectiveLevel])} title="Effective default level">
-              {effectiveLevel}
-            </Badge>
-            <Select value={levelScope} onValueChange={(v) => v && setLevelScope(v as LevelScope)}>
-              <SelectTrigger size="sm" className="w-32 text-xs" aria-label="Autonomy scope">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="incident" disabled={activeId === null}>
-                  This incident
-                </SelectItem>
-                <SelectItem value="global">Global</SelectItem>
-              </SelectContent>
-            </Select>
-            <div
-              className="flex items-center gap-1"
-              role="group"
-              aria-label="Set autonomy level"
-              title={
-                scopeIsIncident
-                  ? `Cap for ${activeId}: only lowers config levels, never raises them`
-                  : "Global cap: lowers every level platform-wide"
-              }
-            >
-              {LEVELS.map((lv) => (
-                <Button
-                  key={lv}
-                  size="xs"
-                  variant="outline"
-                  disabled={levelBusy || killOn || autonomy === null}
-                  onClick={() => void setLevel(lv)}
-                  className={cn("font-mono", currentCap === lv && AUTONOMY_CLASS[lv], currentCap === lv && "ring-1 ring-current")}
-                  aria-pressed={currentCap === lv}
-                >
-                  {lv}
-                </Button>
-              ))}
-            </div>
-            <span className="text-[11px] text-muted-foreground">cap: {currentCap ?? "none"}</span>
-          </div>
-
-          {killOn ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={killBusy || autonomy === null}
-              onClick={() => void toggleKillSwitch(false)}
-              className="border-red-500/60 text-red-300"
-            >
-              <Power className="size-4" aria-hidden />
-              Release kill switch
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              disabled={killBusy || autonomy === null}
-              onClick={() => void toggleKillSwitch(true)}
-              className="bg-red-600 font-semibold text-white hover:bg-red-700"
-              aria-label="Engage kill switch"
-            >
-              <OctagonX className="size-4" aria-hidden />
-              KILL SWITCH
-            </Button>
-          )}
-        </div>
-      </header>
-
-      <div className="flex flex-1">
-        {/* ------------------------------------------------------------ sidebar */}
-        <aside className="flex w-72 shrink-0 flex-col gap-4 border-r border-border p-4">
-          <section>
-            <h2 className="mb-2 text-xs font-medium text-muted-foreground">Scenario replay</h2>
-            <div className="grid grid-cols-4 gap-2">
-              {SCENARIOS.map((s) => (
-                <Button
-                  key={s}
-                  variant="secondary"
-                  size="sm"
-                  disabled={running !== null}
-                  onClick={() => void runScenario(s)}
-                  aria-label={`Run scenario ${s}`}
-                >
-                  {running === s ? <RefreshCw className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-                  {s}
-                </Button>
-              ))}
-            </div>
-            <p className="mt-2 text-xs text-muted-foreground">Runs as <span className="font-mono">{role}</span></p>
-          </section>
-
-          <section className="flex min-h-0 flex-1 flex-col">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-xs font-medium text-muted-foreground">Incidents ({incidents.length})</h2>
-              <Button variant="ghost" size="sm" onClick={() => void loadIncidents()} aria-label="Refresh incidents">
-                <RefreshCw className="size-3.5" />
-              </Button>
-            </div>
-            <ul className="flex flex-col gap-2 overflow-y-auto">
-              {incidents.length === 0 && (
-                <li className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
-                  No incidents yet. Replay a scenario.
-                </li>
-              )}
-              {incidents.map((i) => (
-                <li key={i.id}>
-                  <button
-                    type="button"
-                    onClick={() => selectIncident(i.id)}
-                    className={cn(
-                      "w-full rounded-md border border-border p-3 text-left transition-colors hover:bg-muted/60",
-                      i.id === activeId && "border-sky-500/50 bg-muted",
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs">{i.id}</span>
-                      <span className="text-xs text-muted-foreground">{i.scenario}</span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-xs">{i.summary}</p>
-                    <div className="mt-2 flex flex-wrap items-center gap-1">
-                      <Badge variant="outline" className={SEVERITY_CLASS[i.severity]}>
-                        {i.severity}
-                      </Badge>
-                      <Badge variant="outline" className={STATUS_CLASS[i.status]}>
-                        {i.status}
-                      </Badge>
-                      {i.burn_rate !== null && (
-                        <span className="ml-auto font-mono text-[11px] text-muted-foreground">{burn(i.burn_rate)}</span>
-                      )}
-                    </div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        </aside>
-
-        {/* ------------------------------------------------------------ main */}
-        <main className="flex min-w-0 flex-1 flex-col gap-4 p-5">
-          {notice && (
-            <Alert variant={notice.kind === "error" ? "destructive" : "default"}>
-              <AlertTitle>{notice.title}</AlertTitle>
-              <AlertDescription className="flex items-start justify-between gap-4">
-                <span className="break-all">{notice.text}</span>
-                <Button variant="ghost" size="sm" onClick={() => setNotice(null)}>
-                  Dismiss
-                </Button>
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {active && (
-            <Card size="sm">
-              <CardHeader>
-                <CardTitle className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono">{active.id}</span>
-                  <Badge variant="outline" className={SEVERITY_CLASS[active.severity]}>
-                    {active.severity}
-                  </Badge>
-                  <Badge variant="outline" className={STATUS_CLASS[active.status]}>
-                    {active.status}
-                  </Badge>
-                  <span className="text-sm font-normal text-muted-foreground">
-                    {active.service} · {active.scenario_ref} · {active.created_at_display}
-                  </span>
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="text-sm">
-                <p>{active.summary}</p>
-                {active.severity_reason && <p className="mt-1 text-xs text-muted-foreground">{active.severity_reason}</p>}
-              </CardContent>
-            </Card>
-          )}
-
-          <Tabs defaultValue="observe" className="flex-1">
-            <TabsList>
-              <TabsTrigger value="observe">Observe</TabsTrigger>
-              <TabsTrigger value="attribute">Attribute</TabsTrigger>
-              <TabsTrigger value="remediate">Remediate</TabsTrigger>
-              <TabsTrigger value="agent">Agent &amp; History</TabsTrigger>
-            </TabsList>
-            <TabsContent value="observe" className="pt-4">
-              <ObserveTab incident={active} role={role} onRecomputed={handleRecomputed} onError={showError} />
-            </TabsContent>
-            <TabsContent value="attribute" className="pt-4">
-              <AttributeTab
-                key={active?.id ?? "none"}
-                incident={active}
-                role={role}
-                onChanged={refreshActive}
-                onError={showError}
-              />
-            </TabsContent>
-            <TabsContent value="remediate" className="pt-4">
-              <RemediateTab
-                key={active?.id ?? "none"}
-                incident={active}
-                role={role}
-                onChanged={refreshActive}
-                onError={showError}
-              />
-            </TabsContent>
-            <TabsContent value="agent" className="pt-4">
-              <AgentHistoryTab
-                key={active?.id ?? "none"}
-                incident={active}
-                role={role}
-                killSwitch={killOn}
-                onChanged={refreshActive}
-                onError={showError}
-              />
-            </TabsContent>
-          </Tabs>
-        </main>
-      </div>
+    <div className="flex flex-col gap-2">
+      <span className="font-mono text-xs text-faint">{eyebrow}</span>
+      <h2 id={id} className="font-display text-3xl leading-9 font-medium text-balance md:text-4xl md:leading-11">
+        {children}
+      </h2>
     </div>
   );
 }
 
+function Feature({ tag, title, children, className }: {
+  tag: string;
+  title: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <article className={cn("flex flex-col gap-3 rounded-xl border border-border bg-card p-6", className)}>
+      <span className="font-mono text-xs text-faint">{tag}</span>
+      <h3 className="font-display text-xl leading-7 font-medium">{title}</h3>
+      <div className="flex flex-col gap-3 text-sm leading-6 text-muted-foreground">{children}</div>
+    </article>
+  );
+}
+
+export default function LandingPage() {
+  return (
+    <div className="flex min-h-full flex-col">
+      {/* ------------------------------------------------------------------ nav */}
+      <header className="sticky top-0 z-30 border-b border-border bg-background/90 backdrop-blur-sm">
+        <nav className="mx-auto flex h-14 w-full max-w-7xl items-center gap-6 px-6 md:px-8" aria-label="Main">
+          <Link href="/" className="flex items-center gap-2 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
+            <Activity className="size-4 text-leaf" aria-hidden />
+            <span className="text-sm font-medium">CHA-BAGAN OPS AI</span>
+          </Link>
+          <div className="hidden items-center gap-2 md:flex">
+            <a href="#how" className={NAV_LINK}>
+              How it works
+            </a>
+            <a href="#safety" className={NAV_LINK}>
+              Safety
+            </a>
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <ThemeToggle />
+            <Link href="/console" className={buttonVariants({ size: "default" })}>
+              Open console
+            </Link>
+          </div>
+        </nav>
+      </header>
+
+      <main className="flex flex-1 flex-col">
+        {/* ------------------------------------------------------------------ hero */}
+        <section className="relative isolate overflow-hidden" aria-labelledby="hero-title">
+          {HERO_IMAGE ? (
+            <>
+              <Image
+                src={HERO_IMAGE}
+                alt="Tea garden on rolling hills at sunrise, mist in the valley and a small estate house"
+                fill
+                priority
+                sizes="100vw"
+                // anchor to the top: when the hero is wider than the picture, crop the bottom, never the sky
+                className="-z-20 object-cover object-top"
+              />
+              {/* Text sits on the left, over the bright sunrise: shade that side toward the page colour so the
+                  headline keeps contrast in both themes, and leave the right of the picture clear. */}
+              <div
+                className="absolute inset-0 -z-10 hidden md:block"
+                style={{
+                  background:
+                    "linear-gradient(to right, color-mix(in oklab, var(--background) 92%, transparent) 0%, color-mix(in oklab, var(--background) 78%, transparent) 38%, color-mix(in oklab, var(--background) 20%, transparent) 62%, transparent 80%)",
+                }}
+                aria-hidden
+              />
+              {/* On narrow screens the text spans the full width, so shade evenly instead. */}
+              <div
+                className="absolute inset-0 -z-10 md:hidden"
+                style={{ background: "color-mix(in oklab, var(--background) 80%, transparent)" }}
+                aria-hidden
+              />
+              {/* fade the bottom edge into the next section */}
+              <div className="absolute inset-x-0 bottom-0 -z-10 h-32 bg-linear-to-b from-transparent to-background" aria-hidden />
+            </>
+          ) : (
+            <HeroBackdrop />
+          )}
+          {/* text block on the shaded left side, vertically centred a little above the middle */}
+          <div className="mx-auto flex min-h-[calc(100svh-56px)] w-full max-w-7xl flex-col justify-center px-6 pt-16 pb-28 md:px-8">
+            <div className="landing-rise flex max-w-2xl flex-col gap-6">
+              <span className="font-mono text-xs text-faint">Team IdeaX · AI Builders Hackathon 2026</span>
+              <h1
+                id="hero-title"
+                className="font-display text-4xl leading-10 font-medium text-balance md:text-5xl md:leading-14 xl:text-[56px] xl:leading-15"
+              >
+                An incident commander for the mesh, with a human in charge
+              </h1>
+              <p className="max-w-[56ch] text-base leading-7 text-muted-foreground">
+                A bounded agent that decides whether an SLO is actually burning, traces the failure to a specific
+                configuration change and proposes a safe recovery. It refuses to act when a human or a second controller
+                already owns the outcome.
+              </p>
+              <div className="flex flex-wrap items-center gap-4">
+                <Link href="/console" className={buttonVariants({ size: "lg", className: "px-4" })}>
+                  Open console
+                  <ArrowRight data-icon="inline-end" aria-hidden />
+                </Link>
+                <a href="#how" className={NAV_LINK}>
+                  How it works
+                </a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------------ why the name */}
+        <section className="mx-auto w-full max-w-7xl px-6 py-16 md:px-8 md:py-24" aria-labelledby="name-title">
+          <div className="grid gap-8 lg:grid-cols-12">
+            <div className="lg:col-span-5">
+              <SectionTitle id="name-title" eyebrow="Why the name">
+                The sardar runs the shift. The owner makes the calls
+              </SectionTitle>
+            </div>
+            <p className="max-w-[60ch] text-base leading-7 text-muted-foreground lg:col-span-6 lg:col-start-7">
+              In a Sylhet tea garden, a <em className="not-italic text-foreground">cha bagan</em>, the sardar runs the
+              daily work and the owner makes the big decisions. This agent works the same way. It observes, attributes
+              and proposes inside code-enforced guardrails. A person sets how far it may act alone, approves what the
+              policy holds back, and can stop it with one switch.
+            </p>
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------------ loop */}
+        <section id="how" className={cn("scroll-mt-14 border-y border-border", BAND)} aria-labelledby="how-title">
+          <div className="mx-auto flex w-full max-w-7xl flex-col gap-12 px-6 py-16 md:px-8 md:py-24">
+            <SectionTitle id="how-title" eyebrow="How it works">
+              One loop, from raw telemetry to a closed incident
+            </SectionTitle>
+            <ol className="grid gap-x-6 gap-y-8 sm:grid-cols-2 lg:grid-cols-4">
+              {LOOP.map((s, i) => (
+                <li key={s.step} className="flex flex-col gap-2 border-t border-border pt-4">
+                  <span className="font-mono text-xs tabular-nums text-faint">{String(i + 1).padStart(2, "0")}</span>
+                  <span className="text-base font-medium">{s.step}</span>
+                  <span className="text-sm leading-6 text-muted-foreground">{s.text}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------------ what it does */}
+        <section className="mx-auto w-full max-w-7xl px-6 py-16 md:px-8 md:py-24" aria-labelledby="does-title">
+          <div className="flex flex-col gap-12">
+            <SectionTitle id="does-title" eyebrow="What it does">
+              Evidence first, action last
+            </SectionTitle>
+            <div className="grid gap-4 lg:grid-cols-12">
+              <Feature tag="R1 · R8" title="SLO and burn rate at the edge" className="lg:col-span-7 lg:row-span-2">
+                <p>
+                  The indicator is computed at gateway-edge from both request observations and metric series, so the two
+                  paths can disagree out loud. Each exclusion shows how many requests it removed and what the SLI would
+                  be without it.
+                </p>
+                <p>
+                  Four burn-rate tiers page only when the long and the short window both burn: 14.4×, 6×, 3× and 1×. The
+                  SLO lives in <code className="font-mono text-xs text-foreground">config/slo.yaml</code> and can be
+                  edited live; incidents recompute without re-ingest.
+                </p>
+              </Feature>
+              <Feature tag="R2 · R10" title="Attribution with what was ruled out" className="lg:col-span-5">
+                <p>
+                  Names the object, field, previous and current value and the change event, linked to metric, log and
+                  trace evidence. When evidence is thin it declines to NEEDS_REVIEW instead of guessing.
+                </p>
+              </Feature>
+              <Feature tag="R4 · R5" title="Recovery that can be replayed safely" className="lg:col-span-5">
+                <p>
+                  An ordered ladder from retry to quarantine, idempotent execution, and no RESOLVED until both the cause
+                  is removed and the symptom is gone.
+                </p>
+              </Feature>
+              <Feature tag="R15 · R16" title="A bounded agent with five guardrail layers" className="lg:col-span-12">
+                <p>
+                  The agent observes, plans, calls allowlisted tools and reflects within step, tool-call and token
+                  budgets. Input, tool, output, policy and budget guardrails check every step. Autonomy runs from L0 to
+                  L3, a kill switch drops every incident to observe-only, and the agent can never raise its own level
+                  or approve its own work.
+                </p>
+              </Feature>
+            </div>
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------------ safety gate */}
+        <section id="safety" className={cn("scroll-mt-14 border-t border-border", BAND)} aria-labelledby="safety-title">
+          <div className="mx-auto flex w-full max-w-7xl flex-col gap-10 px-6 py-16 md:px-8 md:py-24">
+            <SectionTitle id="safety-title" eyebrow="Safety gate">
+              Code outside the model decides. The model only proposes
+            </SectionTitle>
+            <p className="max-w-[64ch] text-base leading-7 text-muted-foreground">
+              Every action passes eight guards in this order. A human change under 30 minutes old, an emergency change or
+              a GitOps controller that would undo the fix stops the action before it reaches the mesh.
+            </p>
+            <GateChain layout="row" />
+            <div className="flex flex-col gap-2">
+              <span className="text-xs text-muted-foreground">Incident lifecycle</span>
+              <p className="font-mono text-xs leading-6 wrap-break-word text-faint">
+                {LIFECYCLE.join(" → ")}
+                <span className="text-muted-foreground"> · exits to NEEDS_REVIEW or ESCALATED</span>
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* ------------------------------------------------------------------ closing */}
+        <section className="relative isolate overflow-hidden">
+          {/* the far ridge from the hero returns as a horizon, so the page ends where it began */}
+          <svg
+            className="absolute inset-x-0 bottom-0 -z-10 h-40 w-full md:h-56"
+            viewBox={RIDGE_VIEWBOX}
+            preserveAspectRatio="none"
+            aria-hidden
+            focusable="false"
+          >
+            <path d={RIDGE_PATH} style={{ fill: "var(--landing-sky-2)" }} />
+          </svg>
+          <div className="mx-auto flex w-full max-w-7xl flex-col items-start gap-6 px-6 pt-16 pb-32 md:px-8 md:pt-24 md:pb-48">
+            <h2 className="font-display text-3xl leading-9 font-medium md:text-4xl md:leading-11">
+              Replay a scenario and watch it decide
+            </h2>
+            <p className="max-w-[56ch] text-base leading-7 text-muted-foreground">
+              The console replays scenarios A to H from fixtures. Pick one, follow the evidence, and try to make the
+              agent act where it should not.
+            </p>
+            <Link href="/console" className={buttonVariants({ size: "lg", className: "px-4" })}>
+              Open console
+              <ArrowRight data-icon="inline-end" aria-hidden />
+            </Link>
+          </div>
+        </section>
+      </main>
+
+      {/* ------------------------------------------------------------------ footer */}
+      <footer className="border-t border-border">
+        <div className="mx-auto flex w-full max-w-7xl flex-col gap-2 px-6 py-8 text-xs text-faint md:flex-row md:items-center md:justify-between md:px-8">
+          <span>Kolapata Pay Ltd. and every person, service and record in it are hypothetical</span>
+          <span className="font-mono">Team IdeaX · CHA-BAGAN OPS AI</span>
+        </div>
+      </footer>
+    </div>
+  );
+}

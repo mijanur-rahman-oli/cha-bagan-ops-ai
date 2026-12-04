@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Sequence
+from typing import Any, Sequence
 
 from backend.core.domain.config import BurnTier, ExclusionRule, ServiceSlo, SloConfig, parse_duration
 from backend.core.domain.models import MetricSeries, Observation
@@ -96,6 +96,7 @@ class Indicator:
     canary: Ratio | None
     page_threshold: float
     notes: tuple[str, ...] = field(default_factory=tuple)
+    advanced: Any = None                # Part II: advanced_slo.AdvancedIndicator (72 h counters), else None
 
     @property
     def firing_tiers(self) -> tuple[int, ...]:

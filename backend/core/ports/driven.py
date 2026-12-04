@@ -5,7 +5,8 @@ from datetime import datetime
 from typing import Any, Mapping, Protocol, Sequence
 
 from backend.core.domain.models import (
-    ConfigRevision, HistoryEvent, LogLine, MetricSeries, Observation, ScenarioInfo, TraceSpan,
+    ChangeRecord, ConfigRevision, CounterSeries, HistoryEvent, LogLine, MetricSeries, Observation, ScenarioInfo,
+    TraceSpan,
 )
 from backend.core.domain.state_machine import Incident
 
@@ -14,6 +15,7 @@ class MetricsQuery(Protocol):
     def scenario(self, ref: str) -> ScenarioInfo: ...
     def observations(self, ref: str) -> Sequence[Observation]: ...
     def series(self, ref: str) -> Sequence[MetricSeries]: ...
+    def counters(self, ref: str) -> Sequence[CounterSeries]: ...   # Part II point series; () for Part I
 
 
 class LogQuery(Protocol):
@@ -26,6 +28,7 @@ class TraceQuery(Protocol):
 
 class ChangeEvent(Protocol):
     def revisions(self, ref: str) -> Sequence[ConfigRevision]: ...
+    def change_events(self, ref: str) -> Sequence[ChangeRecord]: ...  # Part II, all four sources; () for Part I
 
 
 class Remediation(Protocol):

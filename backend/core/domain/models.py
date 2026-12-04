@@ -68,6 +68,7 @@ class LogLine:
     upstream_cluster: str | None = None
     request_id: str | None = None
     reporter: str = ""
+    attributes: dict[str, Any] = field(default_factory=dict)  # Part II OTLP attributes (untrusted values)
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,55 @@ class ConfigRevision:
 
 
 @dataclass(frozen=True)
+class AdvancedWindow:
+    """Part II: a long window of fixed-step points (72 h of 1-minute points in the shipped fixtures)."""
+
+    start: datetime
+    end: datetime
+    step_seconds: int
+    points: int
+
+    def at(self, index: int) -> datetime:
+        return self.start + timedelta(seconds=self.step_seconds * index)
+
+
+@dataclass(frozen=True)
+class CounterSeries:
+    """Part II: one Prometheus series as points. Cumulative unless kind == "gauge"; None marks a scrape gap."""
+
+    id: str
+    name: str
+    labels: dict[str, str]
+    kind: str                               # counter | gauge
+    values: tuple[float | None, ...]
+
+
+@dataclass(frozen=True)
+class ChangeRecord:
+    """Part II: a change from any of the four sources (git | gitops | k8s_audit | feature_flag)."""
+
+    id: str
+    source: str
+    at: datetime
+    object_kind: str
+    object_name: str
+    field: str | None
+    previous_value: str | None
+    current_value: str | None
+    actor: str
+    mutating: bool
+    message: str = ""                       # untrusted data
+    merged_by: str | None = None
+    signed: bool | None = None
+    revision: str | None = None             # commit sha or synced revision
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def target(self) -> str:
+        return f"{self.object_kind}/{self.object_name}"
+
+
+@dataclass(frozen=True)
 class ScenarioInfo:
     ref: str
     scenario_id: str
@@ -116,6 +166,7 @@ class ScenarioInfo:
     window_end: datetime
     services: tuple[Service, ...]
     context: dict[str, Any]
+    window: AdvancedWindow | None = None    # set for Part II scenarios only
 
 
 @dataclass(frozen=True)

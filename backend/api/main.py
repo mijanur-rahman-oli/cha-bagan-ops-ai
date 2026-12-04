@@ -9,7 +9,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
@@ -20,6 +20,7 @@ from backend.core.domain.enums import EventType
 from backend.core.domain.models import to_display
 from backend.core.domain.serialize import to_jsonable
 from backend.core.domain.state_machine import Incident, InvalidTransition
+from backend.core.engines import advanced_slo, learning
 from backend.core.engines.guardrails import scan_text
 from backend.core.engines.platform_alerts import PlatformSnapshot, action_counts, evaluate, worker_alive
 from backend.core.engines.remediation import Result
@@ -132,7 +133,9 @@ class SloPatch(BaseModel):
 
 
 def _ref(scenario_id: str, reading: str | None) -> str:
-    return f"{reading or c.reading}/{scenario_id.upper()}"
+    reading = reading or c.reading
+    # Part I/II scenarios are single letters (A..Q); Part II variants are lower-case names (stats-missing, http2).
+    return f"{reading}/{scenario_id.lower() if reading == 'variant' else scenario_id.upper()}"
 
 
 def _scope_ref(scenario_id: str | None, incident_id: str | None, reading: str | None) -> str:
@@ -262,6 +265,15 @@ def services() -> dict[str, Any]:
 @app.get("/slo")
 def get_slo(scenario_id: str | None = None, reading: str | None = None) -> dict[str, Any]:
     return _slo_view(scenario_id, reading)
+
+
+@app.get("/slo/export", response_class=PlainTextResponse)
+def slo_export(format: Literal["openslo", "prometheus"] = "openslo") -> PlainTextResponse:
+    """R8: the live objectives from config/slo.yaml as OpenSLO documents or Prometheus recording/alerting rules."""
+    config = c.slo()
+    text = advanced_slo.export_openslo(config) if format == "openslo" else advanced_slo.export_prometheus_rules(config)
+    return PlainTextResponse(text, media_type="application/yaml",
+                             headers={"Content-Disposition": f'inline; filename="slo-{format}.yaml"'})
 
 
 @app.put("/slo")
@@ -441,6 +453,22 @@ def agent_run(incident_id: str) -> dict[str, Any]:
 @app.post("/incidents/{incident_id}/corrections")
 async def corrections(incident_id: str, request: Request) -> JSONResponse:
     return _reply(c.corrections.record(incident_id, await _json(request)))
+
+
+@app.get("/incidents/{incident_id}/pir", response_model=None)
+def incident_pir(incident_id: str,
+                 format: Literal["json", "markdown"] = "json") -> dict[str, Any] | PlainTextResponse:
+    """R14: structured Post-Incident Review (UTC stored, BST displayed)."""
+    pir = c.service.pir(incident_id)
+    if format == "markdown":
+        return PlainTextResponse(learning.pir_markdown(pir), media_type="text/markdown")
+    return to_jsonable(pir)
+
+
+@app.get("/calibration")
+def calibration() -> dict[str, Any]:
+    """R14: attribution_precision, correct_abstention_rate and evidence_path_validity over stored incidents."""
+    return to_jsonable(c.service.calibration())
 
 
 @app.get("/incidents/{incident_id}/trajectory")

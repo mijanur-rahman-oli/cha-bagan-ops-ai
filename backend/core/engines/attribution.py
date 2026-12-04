@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Sequence
+from typing import Any, Sequence
 
 from backend.core.domain.enums import FailureMode
 from backend.core.domain.models import ConfigRevision, LogLine, MetricSeries, ScenarioInfo, TraceSpan
@@ -107,6 +107,7 @@ class Attribution:
     missing_evidence: tuple[str, ...] = ()
     correlated_with: str | None = None
     localized_to: str | None = None
+    advanced: Any = None                # Part II: advanced_attribution.AdvancedDetail, else None
 
 
 @dataclass

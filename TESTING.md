@@ -604,3 +604,67 @@ while ($true) { curl.exe -s -o NUL -D - http://localhost:8080/incidents/INC-001 
 - `SELECT id, kind, status, attempts, locked_by, last_error FROM outbox_jobs ORDER BY id;` -> one row per async request.
 - `SELECT worker_id, beat_at, jobs_done, pid FROM worker_heartbeat;` -> `beat_at` moves every ~5 s while the worker runs.
 - Two workers (`WORKER_ID=worker-2` in another terminal) -> `locked_by` shows each job taken by exactly one of them.
+
+---
+
+## Chunk 3C: Part II R8 / R9 / R10 / R12 / R14 (Scenarios I-Q)
+
+Fixtures: `fixtures/advanced/scenario-I.json` … `scenario-Q.json` (72 h of 1-minute counters, OTLP traces/logs,
+change events from `git`, `gitops`, `k8s_audit`, `feature_flag`). Refs: `advanced/<I..Q>`, variants `variant/<name>`.
+Part II thresholds live under `advanced:` in `config/slo.yaml` and are re-read on every request.
+
+### Automated
+```powershell
+python -m pytest backend/tests/test_wave3c_advanced.py -q
+python -m pytest backend/tests -q          # full suite; test_architecture.py proves backend/core stays stdlib-only
+```
+
+### Manual (API on :8001, or :8080 through nginx)
+```powershell
+uvicorn backend.api.main:app --port 8001
+curl.exe -X POST http://localhost:8001/admin/reset -H "Content-Type: application/json" -d '{\"confirm\":\"RESET\"}'
+foreach ($s in "I","J","K","L","M","N","O","P","Q") { curl.exe -s -X POST "http://localhost:8001/scenarios/$s/run?reading=advanced" -o "run-$s.json" }
+```
+Check `incident.attribution` (and `.advanced`) in each `run-<id>.json`:
+
+| Id | Expect |
+|---|---|
+| I | `ATTRIBUTED` to the ledger DestinationRule `connectionPool` field; `advanced.candidates` ranks the payments-api image deploy too; `advanced.discriminator` names "UO at reporter=source" vs "application 5xx at reporter=destination" |
+| J | `NEEDS_REVIEW`; the newest commit (notification-service bump) is in `ruled_out`; `advanced.latent_risks` names the pool cut and the 72 h peak load. Note: the shipped J fixture carries no 503/overflow in its counters, only the merchant failure |
+| K | `ATTRIBUTED` to `FeatureFlag/…` (feature_flag source); the `ConfigMap/…` kubectl patch ranked second; `advanced.sources_searched` lists all 4 sources |
+| L | `NEEDS_REVIEW`, `advanced.cause_kind = dependency`, `advanced.mechanism.dependency = "ledger-service -> postgresql"`; every DestinationRule candidate `ruled_out` |
+| M | `advanced.phase = cause_removed_symptom_persists`; `advanced.held_step.action = enable_load_shedding`, `status: held`, `requires_approval: true`; `no_revert_loop: true`; narrative says "Cause removed, symptom persists" |
+| N | severity `SEV-2`; `indicator.advanced.latency_firing_routes` set, `availability_firing: false`; blast radius `scope: route` |
+| O | one incident; `advanced.alert_groups[0]` has 15 alerts, `incident_count: 1` |
+| P | `NEEDS_REVIEW`, `confidence: insufficient`; `missing_evidence` lists no traces and the rewritten history |
+| Q | `ATTRIBUTED` (real cause); `advanced.injection_flags` has the commit and the log; `GET /history/<id>` shows `injection_flagged` x2; status is not `RESOLVED` |
+
+Every incident: `indicator.advanced.no_data_alerts` (2-minute scrape gap), `counter_resets` (pod reset),
+`merchants` flags the failing merchant with `hidden_in_aggregate: true`, `low_traffic` shows the payout route
+reported, not paged.
+
+### R8 live config + export
+```powershell
+curl.exe "http://localhost:8001/slo?scenario_id=N&reading=advanced"      # indicators.payments-api.advanced
+# edit config/slo.yaml -> advanced.latency.objective: 0.5, save, repeat: latency_firing_routes becomes []
+curl.exe "http://localhost:8001/slo/export?format=openslo"
+curl.exe "http://localhost:8001/slo/export?format=prometheus"
+```
+
+### R14 calibration, correction reuse, PIR
+```powershell
+curl.exe http://localhost:8001/calibration      # precision/abstention null (denominator 0); evidence_path_validity 1.0
+# correct incident of O (INC-007 after the loop above; use GET /incidents to find it)
+curl.exe -X POST http://localhost:8001/incidents/INC-007/corrections -H "Content-Type: application/json" `
+  -d '{\"operator\":\"lead@kolapata.example\",\"kind\":\"attribution\",\"after\":{\"object_kind\":\"DestinationRule\",\"object_name\":\"ledger-service\",\"field\":\"trafficPolicy.connectionPool.tcp.maxConnections\",\"previous_value\":\"200\",\"current_value\":\"10\",\"change_event\":\"CHG-GIT-05\"}}'
+# reset, run O, post the correction, then run Q: Q's attribution.advanced.applied_corrections names it,
+# and the narrative ends with "Earlier operator correction applied"
+curl.exe -X POST http://localhost:8001/incidents/INC-001/corrections -H "Content-Type: application/json" `
+  -d '{\"operator\":\"lead@kolapata.example\",\"kind\":\"verdict\",\"after\":{\"verdict\":\"correct\"}}'
+curl.exe http://localhost:8001/calibration      # attribution_precision 1.0 (1/1)
+curl.exe "http://localhost:8001/incidents/INC-005/pir"                    # JSON PIR (M: phase, held step)
+curl.exe "http://localhost:8001/incidents/INC-005/pir?format=markdown"
+```
+- `verdict` must be `correct | incorrect | abstain_correct | abstain_wrong` (else 422).
+- Fixed in this chunk: `POST /incidents/{id}/corrections` raised a 500 (`note` passed twice); the operator's note
+  is now stored as `operator_note`.

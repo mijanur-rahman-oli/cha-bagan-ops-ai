@@ -32,6 +32,37 @@ history_assumption: sustained  # sustained | clean: how windows longer than the 
 severity:
   sev1_burn_factor: 14.4       # R3: user-visible burn at or above this is SEV-1
 
+advanced:                     # Part II (R8) over 72 h of 1-minute counters; edits apply on the next request
+  availability:               # "$edge" = the edge_path service above; "5xx" = any 5.. status
+    total:
+      - { metric: istio_requests_total, match: { reporter: destination, destination_service: $edge } }
+      - { metric: istio_requests_total, match: { reporter: source, source_workload: $edge, response_code: 5xx } }
+    bad:
+      - { metric: istio_requests_total, match: { reporter: destination, destination_service: $edge, response_code: 5xx } }
+      - { metric: istio_requests_total, match: { reporter: source, source_workload: $edge, response_code: 5xx } }
+    breakdown_labels: [pod, route]   # per-pod / per-route series are breakdowns, never added to totals
+  latency:                    # 0.99 under 300 ms == p99 <= 300 ms on each route of the edge
+    metric: istio_request_duration_milliseconds_bucket
+    threshold_ms: 300
+    objective: 0.99
+    alert_windows: [5m, 30m]  # the slow share must breach in every window
+    alert_burn_factor: 2      # ... at >= 2x the allowed slow share
+  per_merchant:
+    metric: payments_requests_total
+    label: merchant
+    error_outcome: error
+    alert_ratio: 0.5          # a merchant at >= 50% errors is flagged even when the aggregate is healthy
+    min_events: 20
+    window: 2h
+  low_traffic:
+    min_events: 100           # fewer requests than this in the window: report, do not page
+    window: 1h
+  onset:
+    burn_factor: 3            # first sustained minute burning at >= 3x marks the symptom onset
+    sustain_minutes: 3
+  alert_storm:
+    window_seconds: 120       # alerts within this window collapse into one incident
+
 safety:
   human_change_hold_minutes: 30
   emergency_pattern: "^EMERGENCY-"

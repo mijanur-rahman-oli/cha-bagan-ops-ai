@@ -407,6 +407,7 @@ class AutonomyControl:
 # --------------------------------------------------------------------------- operator corrections
 
 _ATTRIBUTION_FIELDS = ("object_kind", "object_name", "field", "previous_value", "current_value", "change_event")
+_VERDICTS = ("correct", "incorrect", "abstain_correct", "abstain_wrong")   # R14 calibration labels
 
 
 class Corrections:
@@ -424,24 +425,30 @@ class Corrections:
         operator, kind, after = body.get("operator"), body.get("kind"), body.get("after")
         if not isinstance(operator, str) or not operator.strip():
             return Result.error(422, "INVALID_FIELD", "operator is required", "set operator", field="operator")
-        if kind not in ("attribution", "plan"):
-            return Result.error(422, "INVALID_FIELD", "kind must be attribution or plan", "set kind", field="kind")
+        if kind not in ("attribution", "plan", "verdict"):
+            return Result.error(422, "INVALID_FIELD", "kind must be attribution, plan or verdict", "set kind",
+                                field="kind")
         if not isinstance(after, Mapping):
             return Result.error(422, "INVALID_FIELD", "after must be an object", "set after", field="after")
-        needed = _ATTRIBUTION_FIELDS if kind == "attribution" else ("action",)
+        needed = {"attribution": _ATTRIBUTION_FIELDS, "plan": ("action",), "verdict": ("verdict",)}[kind]
         missing = [f for f in needed if not isinstance(after.get(f), str) or not after.get(f)]
         if missing:
             return Result.error(422, "INVALID_FIELD", f"after is missing {', '.join(missing)}",
                                 "send every required field", field=f"after.{missing[0]}")
+        if kind == "verdict" and after["verdict"] not in _VERDICTS:
+            return Result.error(422, "INVALID_FIELD", f"verdict must be one of {', '.join(_VERDICTS)}",
+                                "send a known verdict", field="after.verdict")
         if self._store.get_incident(incident_id) is None:
             return Result.error(404, "NOT_FOUND", f"incident {incident_id} not found", "use GET /incidents")
         if is_agent(operator):
             return Result.error(403, "FORBIDDEN", "corrections come from human operators only", "a human must do this")
         e = self._rec.event(incident_id, EventType.OPERATOR_CORRECTION, operator, f"{kind} corrected by {operator}",
                             correction_kind=kind, before=body.get("before"), after=dict(after),
-                            note=str(body.get("note") or ""))
+                            operator_note=str(body.get("note") or ""))  # `note` is the event summary
         return Result(201, {"incident_id": incident_id, "correction_id": e.id, "kind": kind,
-                            "applies": "next agent step" if kind == "plan" else "agent context and audit"})
+                            "applies": {"plan": "next agent step", "attribution": "agent context, audit and later "
+                                        "attributions with the same mechanism (R14)",
+                                        "verdict": "calibration metrics (GET /calibration)"}[kind]})
 
     def for_incident(self, incident_id: str) -> list[dict[str, Any]]:
         return [{"id": e.id, "operator": e.actor, "at": e.timestamp.isoformat(), **dict(e.data)}

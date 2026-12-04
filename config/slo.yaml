@@ -27,6 +27,11 @@ burn_rate_ladder:             # Section 5, R1 (fixed tiers). Long and short wind
   - { tier: 3, long: 1d,  short: 2h,  factor: 3,    action: page }   # Part I treats all four as paging
   - { tier: 4, long: 3d,  short: 6h,  factor: 1,    action: page }
 
+history_assumption: sustained  # sustained | clean: how windows longer than the observed data are filled (Section 17 item 5)
+
+severity:
+  sev1_burn_factor: 14.4       # R3: user-visible burn at or above this is SEV-1
+
 safety:
   human_change_hold_minutes: 30
   emergency_pattern: "^EMERGENCY-"

@@ -1,0 +1,5 @@
+fastapi>=0.118,<1
+uvicorn>=0.37,<1
+pydantic>=2.12,<3
+PyYAML>=6.0.3,<7
+pytest>=8.4,<10

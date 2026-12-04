@@ -1,21 +1,35 @@
-"""Composition root: choose adapters from .env and config/agent.yaml."""
+"""Composition root: choose adapters from .env and config/agent.yaml, and wire the Wave 1 + Wave 2 engines."""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import Any, Callable
 
 from backend.adapters.config.settings import SloConfigProvider, load_env, load_yaml
 from backend.adapters.reasoning.fault_adapter import FaultReasoning
 from backend.adapters.reasoning.llm_adapter import LlmReasoning, LlmSettings
 from backend.adapters.reasoning.rules_adapter import RulesReasoning
+from backend.adapters.remediation.git_pr_saga import GitPrSaga
+from backend.adapters.remediation.router import ChannelRouter
+from backend.adapters.remediation.simulated_cluster import SimulatedCluster
 from backend.adapters.storage.memory_store import MemoryAuditStore
 from backend.adapters.system.basic import LogNotification, SystemClock
 from backend.adapters.telemetry.fixture_adapter import FixtureTelemetry
-from backend.core.ports.driven import Reasoning
+from backend.core.domain.models import to_utc
+from backend.core.domain.state_machine import Incident
+from backend.core.engines.agent_loop import AgentLoop, AutonomyControl, CoreTools, Corrections
+from backend.core.engines.guardrails import AgentPolicy
+from backend.core.engines.remediation import RemediationEngine
+from backend.core.engines.safety_chain import SafetyPolicy
+from backend.core.engines.verification import VerificationEngine
+from backend.core.engines.workflow import IncidentWorkflow
+from backend.core.ports.driven import Clock, Reasoning
 from backend.core.services.incident_service import IncidentService
 
 ROOT = Path(__file__).resolve().parents[2]
+AGENT_YAML = ROOT / "config" / "agent.yaml"
 
 
 @dataclass
@@ -27,6 +41,14 @@ class Container:
     reading: str
     reasoning_name: str
     instance: str
+    cluster: SimulatedCluster
+    saga: GitPrSaga
+    remediation: RemediationEngine
+    verification: VerificationEngine
+    workflow: IncidentWorkflow
+    control: AutonomyControl
+    corrections: Corrections
+    agent: AgentLoop
 
 
 def _reasoning(agent: dict) -> tuple[str, Reasoning]:
@@ -44,15 +66,57 @@ def _reasoning(agent: dict) -> tuple[str, Reasoning]:
     raise ValueError(f"unknown reasoning adapter {name!r} (rules | llm | fault)")
 
 
-def build() -> Container:
+def _agent_raw() -> dict[str, Any]:
+    """Re-read on every call so edits to config/agent.yaml apply without a restart."""
+    return load_yaml(AGENT_YAML) if AGENT_YAML.is_file() else {}
+
+
+def _reference_time(telemetry: FixtureTelemetry, clock: Clock) -> Callable[[Incident], datetime]:
+    """Human-recency is judged at the scenario's `context.decision_time` when the fixture declares one (Scenario F:
+    "a human just changed it"), otherwise at the wall clock. SAFETY_REFERENCE_TIME=wall forces the wall clock."""
+    mode = os.getenv("SAFETY_REFERENCE_TIME", "decision_time").lower()
+
+    def reference(incident: Incident) -> datetime:
+        if mode != "wall":
+            at = (telemetry.scenario(incident.scenario_ref).context or {}).get("decision_time")
+            if at:
+                return to_utc(str(at))
+        return clock.now()
+
+    return reference
+
+
+def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | None = None,
+          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None) -> Container:
+    """Keyword overrides exist for tests and demos; production wiring comes from .env and config files.
+    `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same)."""
     load_env(ROOT / ".env")
-    agent_path = ROOT / "config" / "agent.yaml"
-    agent = load_yaml(agent_path) if agent_path.is_file() else {}
-    name, reasoning = _reasoning(agent)
-    telemetry = FixtureTelemetry(ROOT / "fixtures")
+    if reasoning is not None:
+        name, chosen = type(reasoning).__name__, reasoning
+    else:
+        name, chosen = _reasoning(_agent_raw())
+    telemetry = telemetry or FixtureTelemetry(ROOT / "fixtures")
+    clock = clock or SystemClock()
     store = MemoryAuditStore()
+    notifier = LogNotification()
     slo = SloConfigProvider(Path(os.getenv("SLO_CONFIG") or ROOT / "config" / "slo.yaml"))
-    service = IncidentService(telemetry, telemetry, telemetry, telemetry, reasoning, LogNotification(), store,
-                              SystemClock(), slo)
+    service = IncidentService(telemetry, telemetry, telemetry, telemetry, chosen, notifier, store, clock, slo)
+
+    def base_policy() -> SafetyPolicy:
+        return SafetyPolicy.from_mappings(slo.raw(), _agent_raw())
+
+    control = AutonomyControl(store, clock, base_policy)
+    cluster = SimulatedCluster()
+    saga = GitPrSaga(cluster)
+    remediation = RemediationEngine(store, clock, ChannelRouter(cluster, saga), telemetry, telemetry, notifier,
+                                    control.effective_policy, reference_time=_reference_time(telemetry, clock))
+    saga.bind_safety_check(remediation.safety_check)
+    verification = VerificationEngine(store, clock, notifier, control.effective_policy)
+    workflow = IncidentWorkflow(store, clock, telemetry, telemetry, telemetry, telemetry, notifier,
+                                control.effective_policy)
+    corrections = Corrections(store, clock)
+    tools = CoreTools(store, clock, telemetry, telemetry, telemetry, telemetry, notifier, remediation)
+    agent = AgentLoop(store, clock, agent_reasoning or chosen, tools, control, corrections, lambda: AgentPolicy.from_mapping(_agent_raw()))
     return Container(service, telemetry, store, slo, os.getenv("FIXTURE_READING", "corrected"), name,
-                     os.getenv("INSTANCE_ID", "api-1"))
+                     os.getenv("INSTANCE_ID", "api-1"), cluster, saga, remediation, verification, workflow, control,
+                     corrections, agent)

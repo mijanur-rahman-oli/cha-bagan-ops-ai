@@ -19,4 +19,6 @@ class FaultReasoning:
     def explain(self, brief: ReasoningBrief) -> ReasoningOutput:
         item = self._outputs[self._next % len(self._outputs)]
         self._next += 1
-        return ReasoningOutput(f"fault:{item['id']}", item["raw"])
+        # The fixture says any incident works: point its placeholder incident at the live one.
+        raw = item["raw"].replace('"INC-R01"', json.dumps(brief.incident_id))
+        return ReasoningOutput(f"fault:{item['id']}", raw)

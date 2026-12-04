@@ -668,3 +668,71 @@ curl.exe "http://localhost:8001/incidents/INC-005/pir?format=markdown"
 - `verdict` must be `correct | incorrect | abstain_correct | abstain_wrong` (else 422).
 - Fixed in this chunk: `POST /incidents/{id}/corrections` raised a 500 (`note` passed twice); the operator's note
   is now stored as `operator_note`.
+
+## Chunk 3D: R7 live telemetry adapter + R13 platform meta-observability
+
+### Automated
+```powershell
+python -m pytest backend/tests/test_wave3d_otel_and_swap.py -q
+python -m pytest backend/tests/test_architecture.py -q        # backend/core stays stdlib-only
+python -m pytest backend/tests -q                             # full suite (conftest forces fixture + OTel no-op)
+```
+No test needs Docker. The live backends are `httpx.MockTransport` stand-ins built from the fixtures, or
+unreachable URLs (`http://127.0.0.1:9`, 0.3 s timeout).
+
+| Test | Checks |
+|---|---|
+| `test_config_only_telemetry_swap_runs_the_same_incident` | `TELEMETRY_ADAPTER=fixture` and `=live` (stack down) give the same scenario I verdict; observability says `degraded_mode: true`, `DEGRADED (read-only)` |
+| `test_live_adapter_over_a_running_stack_matches_fixture_answer` | PromQL/LogQL/TraceQL path returns the fixture's verdict; counts equal the fixture's (no double counting) |
+| `test_config_only_reasoning_swap_rules_vs_fault` | `REASONING_ADAPTER=rules` vs `fault`: same attribution, fault output rejected by the guardrails |
+| `test_unreachable_backends_degrade_labelled_without_crash_or_double_count` | breaker opens, no network calls while open, `collector_outage` after 90 s |
+| `test_pipeline_faults_reported_as_quality_gaps` | `split_tail_sampler`, `dropped_exemplars`, `broken_traceparent` |
+| `test_meta_otel_*` | stage/tool/LLM spans exported; Collector offline is a labelled no-op; dead-man's switch goes false after 30 s |
+
+### Manual: live stack
+```powershell
+docker compose -f stack/docker-compose.yml up -d
+python tools/replay_otlp.py I --shift-to-now          # traces + logs of scenario I into the Collector
+# 72 h counters into Prometheus (see stack/README.md: promtool tsdb create-blocks-from openmetrics)
+python tools/counters_to_openmetrics.py I > scenario-I.om
+```
+Set these in `.env` (only configuration changes, no code changes):
+```
+TELEMETRY_ADAPTER=live
+PROMETHEUS_URL=http://localhost:9090
+LOKI_URL=http://localhost:3100
+TEMPO_URL=http://localhost:3200
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+```powershell
+python -m uvicorn backend.api.main:app --port 8001
+curl.exe -X POST "http://localhost:8001/scenarios/I/run?reading=advanced"
+curl.exe http://localhost:8001/platform/observability
+#   telemetry_adapter: "live", degraded_mode: false, telemetry.backends.*.source: "live"
+#   (logs/spans: last_read.time_shift_seconds shows the --shift-to-now offset that was undone)
+#   platform_sli.{sli,objective,good,total,by_kind}, dead_mans_switch_ok: true, meta_otel.exporter: "exporting"
+curl.exe "http://localhost:8001/platform/telemetry/quality?scenario_id=I&reading=advanced"
+#   kinds include broken_traceparent (scenario I) and dropped_exemplars (Prometheus has no exemplar storage)
+```
+Grafana (http://localhost:3000): Tempo, search `{ resource.service.name = "cha-bagan-ops-ai" }` shows one
+`POST /scenarios/{scenario_id}/run` stage span with `telemetry.*` (tool) and `reasoning.explain` (LLM) children.
+Prometheus: `chabagan_platform_operations_total`, and the dead-man's-switch rule
+`time() - max(chabagan_platform_heartbeat_timestamp_seconds) > 30`.
+
+### Manual: R7 pipeline faults
+```powershell
+docker compose -f stack/docker-compose.yml -f stack/faults/docker-compose.faults.yml up -d
+python tools/replay_otlp.py I --shift-to-now --split
+curl.exe "http://localhost:8001/platform/telemetry/quality?scenario_id=I&reading=advanced"   # split_tail_sampler
+bash stack/faults/collector_outage.sh 90
+curl.exe http://localhost:8001/platform/observability
+#   degraded_mode: true, degraded_label "DEGRADED (read-only): otel-collector unreachable ..."
+#   meta_otel.exporter "no-op until Collector returns"; after 90 s telemetry_quality_gaps has collector_outage
+docker compose -f stack/docker-compose.yml stop loki
+curl.exe -X POST "http://localhost:8001/admin/reset"; curl.exe -X POST "http://localhost:8001/scenarios/I/run?reading=advanced"
+#   still 200, same verdict; telemetry.backends.loki.source "fixture-fallback (degraded)"
+docker compose -f stack/docker-compose.yml start loki   # breaker half-opens after 30 s, source returns to "live"
+```
+Knobs: `TELEMETRY_FALLBACK=fixture|empty`, `LIVE_TIMEOUT_SECONDS`, `TELEMETRY_OUTAGE_SECONDS` (90),
+`LIVE_BREAKER_FAILURES`, `LIVE_BREAKER_RESET_SECONDS`, `OTEL_SDK_DISABLED=true`. In `config/agent.yaml`
+`platform:`: `own_slo_objective`, `meta_heartbeat_seconds`, `dead_mans_switch_seconds` (applied live).

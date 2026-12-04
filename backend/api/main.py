@@ -20,7 +20,7 @@ from backend.core.domain.enums import EventType
 from backend.core.domain.models import to_display
 from backend.core.domain.serialize import to_jsonable
 from backend.core.domain.state_machine import Incident, InvalidTransition
-from backend.core.engines import advanced_slo, learning
+from backend.core.engines import advanced_slo, learning, telemetry_quality
 from backend.core.engines.guardrails import scan_text
 from backend.core.engines.platform_alerts import PlatformSnapshot, action_counts, evaluate, worker_alive
 from backend.core.engines.remediation import Result
@@ -31,12 +31,20 @@ app = FastAPI(title="CHA-BAGAN OPS AI", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
                    allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Instance-Id"])
 c = build()
+c.meta.start_heartbeat(float((c.platform_raw() or {}).get("meta_heartbeat_seconds") or 10))   # R13 dead-man's switch
 
 
 @app.middleware("http")
 async def _instance_header(request: Request, call_next):
-    """R17: every response names the API instance that served it (visible through the :8080 load balancer)."""
-    response = await call_next(request)
+    """R17: every response names the API instance that served it (visible through the :8080 load balancer).
+    R13: every request is one pipeline-stage span; tool and LLM spans made while serving it are its children."""
+    meta = c.meta
+    with meta.span(f"{request.method} {request.url.path}", "stage", **{"http.request.method": request.method}) as span:
+        response = await call_next(request)
+        route = request.scope.get("route")
+        span.name = f"{request.method} {getattr(route, 'path', request.url.path)}"
+        span.attributes["http.response.status_code"] = response.status_code
+        span.ok = response.status_code < 500
     response.headers["X-Instance-Id"] = c.instance
     return response
 
@@ -533,10 +541,60 @@ def _snapshot() -> PlatformSnapshot:
         return PlatformSnapshot(c.instance, False)
 
 
+def _positive(raw: dict[str, Any], name: str, default: float, upper: float | None = None) -> float:
+    value = raw.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or (upper and value >= upper):
+        raise ConfigError(f"platform.{name}", f"platform.{name} must be a number > 0"
+                                              + (f" and < {upper:g}" if upper else ""))
+    return float(value)
+
+
+def _telemetry_status(probe: bool = True) -> dict[str, Any]:
+    """R7: which adapter serves telemetry, and whether any backend is degraded (labelled, never silent)."""
+    raw = c.telemetry_raw
+    if hasattr(raw, "status"):
+        if probe:
+            raw.probe()
+        return raw.status()
+    return {"adapter": c.telemetry_name, "degraded_mode": False, "read_only": False,
+            "label": "FIXTURE: shipped fixtures (offline replay)", "backends": {}}
+
+
+def _collector_backend() -> dict[str, dict[str, Any]]:
+    m = c.meta.status()
+    if not m["enabled"] or m["collector_ok"] is not False:
+        return {}
+    return {"otel-collector": {"signal": "pipeline", "ok": False, "down_seconds": m["collector_down_seconds"],
+                               "error": m["collector_error"], "source": "self-telemetry buffered then dropped"}}
+
+
+@app.get("/platform/telemetry/quality")
+def telemetry_quality_view(scenario_id: str = "I", reading: str | None = "advanced") -> dict[str, Any]:
+    """R7: pipeline faults (broken traceparent, split tail sampler, dropped exemplars, outages) as explicit gaps."""
+    ref = _ref(scenario_id, reading)
+    c.telemetry.scenario(ref)                                   # unknown scenario -> 404
+    raw = c.telemetry_raw
+    gaps = list(raw.quality(ref)) if hasattr(raw, "quality") else telemetry_quality.assess(c.telemetry.spans(ref))
+    gaps.extend(telemetry_quality.backend_gaps(_collector_backend()))
+    return {"scenario": ref, "telemetry_adapter": c.telemetry_name, **telemetry_quality.summary(gaps),
+            "telemetry": _telemetry_status(probe=False)}
+
+
 @app.get("/platform/observability")
 def platform_observability() -> dict[str, Any]:
     """14B / R13: the platform watching itself. Alert thresholds come from config/agent.yaml `platform:`."""
     thresholds = c.platform()
+    platform_raw = c.platform_raw()
+    objective = _positive(platform_raw, "own_slo_objective", 0.99, upper=1.0)
+    dms = c.meta.dead_mans_switch(_positive(platform_raw, "dead_mans_switch_seconds", 30.0))
+    telemetry = _telemetry_status()
+    meta = c.meta.status()
+    collector = _collector_backend()
+    degraded = bool(telemetry["degraded_mode"] or collector)
+    reasons = [f"{name} unreachable" for name, b in telemetry.get("backends", {}).items() if not b["ok"]]
+    reasons += ["otel-collector unreachable (self-telemetry is a no-op)"] if collector else []
+    pipeline_gaps = telemetry_quality.backend_gaps({**telemetry.get("backends", {}), **collector},
+                                                   float(telemetry.get("outage_threshold_seconds") or 90))
     now = c.wall.now()
     snap = _snapshot()
     alerts = evaluate(snap, thresholds, now)
@@ -544,6 +602,15 @@ def platform_observability() -> dict[str, Any]:
     q = snap.queue
     return {
         "instance_id": c.instance, "storage": c.storage_name,
+        "telemetry_adapter": c.telemetry_name,
+        "degraded_mode": degraded,
+        "degraded_label": ("DEGRADED (read-only): " + "; ".join(reasons)) if degraded else None,
+        "telemetry": telemetry,
+        "telemetry_quality_gaps": [g.as_dict() for g in pipeline_gaps],
+        "platform_sli": c.meta.platform_sli(objective),
+        "dead_mans_switch_ok": dms["ok"],
+        "dead_mans_switch": dms,
+        "meta_otel": meta,
         "db": {"ok": snap.db_ok, "status": "up" if snap.db_ok else "down"},
         "worker_alive": worker_alive(snap, thresholds),
         "worker_last_heartbeat": newest.beat_at.isoformat() if newest else None,

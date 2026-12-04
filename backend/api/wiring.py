@@ -17,7 +17,9 @@ from backend.adapters.remediation.router import ChannelRouter
 from backend.adapters.remediation.simulated_cluster import SimulatedCluster
 from backend.adapters.storage.memory_store import MemoryAuditStore
 from backend.adapters.system.basic import LogNotification, SystemClock
+from backend.adapters.system.meta_otel import MetaOtel
 from backend.adapters.telemetry.fixture_adapter import FixtureTelemetry
+from backend.adapters.telemetry.live_stack_adapter import LiveSettings, LiveStackTelemetry
 from backend.core.domain.models import to_utc
 from backend.core.domain.state_machine import Incident
 from backend.core.engines.agent_loop import AgentLoop, AutonomyControl, CoreTools, Corrections
@@ -40,11 +42,15 @@ if TYPE_CHECKING:
 else:
     Store = Any
 
+Telemetry = Union[FixtureTelemetry, LiveStackTelemetry]
+# Port reads that become R13 "tool" spans (scenario()/available() are metadata lookups, not tool calls).
+TELEMETRY_SPANS = frozenset({"counters", "logs", "spans", "series", "observations", "revisions", "change_events"})
+
 
 @dataclass
 class Container:
     service: IncidentService
-    telemetry: FixtureTelemetry
+    telemetry: Any                                # instrumented proxy over `telemetry_raw` (same port methods)
     store: Store
     storage_name: str
     slo: SloConfigProvider
@@ -61,6 +67,10 @@ class Container:
     agent: AgentLoop
     wall: Clock                                   # real time for platform health (14B); `clock` may be a replay
     platform: Callable[[], PlatformThresholds]    # re-reads config/agent.yaml `platform:` on every call
+    telemetry_raw: Telemetry                      # the adapter itself (status / quality / probe)
+    telemetry_name: str                           # fixture | live   (TELEMETRY_ADAPTER)
+    meta: MetaOtel                                # R13 self-telemetry
+    platform_raw: Callable[[], dict[str, Any]]    # config/agent.yaml `platform:` as written (own-SLO, dead-man's switch)
 
 
 def _reasoning(agent: dict) -> tuple[str, Reasoning]:
@@ -76,6 +86,19 @@ def _reasoning(agent: dict) -> tuple[str, Reasoning]:
         timeout = float((section.get("llm") or {}).get("timeout_seconds", 30))
         return name, LlmReasoning(LlmSettings(provider, key, os.getenv("AI_MODEL", ""), timeout), RulesReasoning())
     raise ValueError(f"unknown reasoning adapter {name!r} (rules | llm | fault)")
+
+
+def _telemetry(agent: dict) -> tuple[str, Telemetry]:
+    """TELEMETRY_ADAPTER=fixture|live (overrides config/agent.yaml `telemetry.adapter`). Section 19 port swap:
+    nothing but this setting changes between replaying fixtures and querying Prometheus/Loki/Tempo."""
+    section = agent.get("telemetry") or {}
+    name = (os.getenv("TELEMETRY_ADAPTER") or section.get("adapter") or "fixture").strip().lower()
+    fixtures = FixtureTelemetry(ROOT / "fixtures")
+    if name == "fixture":
+        return name, fixtures
+    if name == "live":
+        return name, LiveStackTelemetry(fixtures, LiveSettings.from_env())
+    raise ValueError(f"unknown telemetry adapter {name!r} (fixture | live)")
 
 
 def _storage(instance: str) -> tuple[str, Store]:
@@ -100,7 +123,7 @@ def _agent_raw() -> dict[str, Any]:
     return load_yaml(AGENT_YAML) if AGENT_YAML.is_file() else {}
 
 
-def _reference_time(telemetry: FixtureTelemetry, clock: Clock) -> Callable[[Incident], datetime]:
+def _reference_time(telemetry: Telemetry, clock: Clock) -> Callable[[Incident], datetime]:
     """Human-recency is judged at the scenario's `context.decision_time` when the fixture declares one (Scenario F:
     "a human just changed it"), otherwise at the wall clock. SAFETY_REFERENCE_TIME=wall forces the wall clock."""
     mode = os.getenv("SAFETY_REFERENCE_TIME", "decision_time").lower()
@@ -125,20 +148,32 @@ def _self_heal(cluster: SimulatedCluster) -> None:
 
 
 def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | None = None,
-          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None,
-          store: Store | None = None, platform_clock: Clock | None = None) -> Container:
+          telemetry: Telemetry | None = None, clock: Clock | None = None,
+          store: Store | None = None, platform_clock: Clock | None = None,
+          meta: MetaOtel | None = None) -> Container:
     """Keyword overrides exist for tests and demos; production wiring comes from .env and config files.
     `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same).
     `store` injects a storage adapter (tests share one PostgreSQL database between two containers this way).
-    `platform_clock` is the time platform alerts are judged at (default: wall clock, even when `clock` is fixed)."""
+    `platform_clock` is the time platform alerts are judged at (default: wall clock, even when `clock` is fixed).
+    `meta` injects the R13 self-telemetry emitter (default: OTEL_EXPORTER_OTLP_ENDPOINT, no-op when offline)."""
     load_env(ROOT / ".env")
     if reasoning is not None:
         name, chosen = type(reasoning).__name__, reasoning
     else:
         name, chosen = _reasoning(_agent_raw())
-    telemetry = telemetry or FixtureTelemetry(ROOT / "fixtures")
+    if telemetry is not None:
+        telemetry_name = "live" if isinstance(telemetry, LiveStackTelemetry) else "fixture"
+    else:
+        telemetry_name, telemetry = _telemetry(_agent_raw())
+    raw_telemetry = telemetry
     clock = clock or SystemClock()
     instance = os.getenv("INSTANCE_ID", "api-1")
+    meta = meta or MetaOtel.from_env(instance)
+    # R13: every port read is a tool span and every reasoning call an LLM span. Core code sees the same ports.
+    telemetry = meta.wrap(raw_telemetry, "tool", "telemetry", TELEMETRY_SPANS)
+    chosen = meta.wrap(chosen, "llm", "reasoning", frozenset({"explain"}))
+    if agent_reasoning is not None:
+        agent_reasoning = meta.wrap(agent_reasoning, "llm", "reasoning", frozenset({"explain"}))
     if store is not None:
         storage_name = "memory" if isinstance(store, MemoryAuditStore) else "postgres"
     else:
@@ -155,7 +190,7 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
     _self_heal(cluster)
     saga = GitPrSaga(cluster)
     remediation = RemediationEngine(store, clock, ChannelRouter(cluster, saga), telemetry, telemetry, notifier,
-                                    control.effective_policy, reference_time=_reference_time(telemetry, clock))
+                                    control.effective_policy, reference_time=_reference_time(raw_telemetry, clock))
     saga.bind_safety_check(remediation.safety_check)
     verification = VerificationEngine(store, clock, notifier, control.effective_policy)
     workflow = IncidentWorkflow(store, clock, telemetry, telemetry, telemetry, telemetry, notifier,
@@ -166,4 +201,5 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
     return Container(service, telemetry, store, storage_name, slo, os.getenv("FIXTURE_READING", "corrected"), name,
                      instance, cluster, saga, remediation, verification, workflow, control,
                      corrections, agent, platform_clock or SystemClock(),
-                     lambda: PlatformThresholds.from_mapping(_agent_raw().get("platform")))
+                     lambda: PlatformThresholds.from_mapping(_agent_raw().get("platform")),
+                     raw_telemetry, telemetry_name, meta, lambda: dict(_agent_raw().get("platform") or {}))

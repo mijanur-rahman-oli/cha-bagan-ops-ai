@@ -42,3 +42,9 @@ platform:                   # R17 worker + 14B platform alerts (GET /platform/ob
   worker_stale_seconds: 15         # alert (b): no heartbeat for longer than this = worker stalled
   queue_age_threshold_seconds: 60  # alert (b): oldest pending outbox job older than this
   revert_window_minutes: 60        # alert (c): self-heal reverts in this window keep the alert firing
+  own_slo_objective: 0.99          # R13: good platform operations / all (stages, tool calls, LLM calls), 1 h window
+  meta_heartbeat_seconds: 10       # R13: dead-man's switch beat (chabagan_platform_heartbeat_timestamp_seconds)
+  dead_mans_switch_seconds: 30     # R13: no beat for longer than this = dead_mans_switch_ok false
+
+telemetry:                  # R7 (TELEMETRY_ADAPTER overrides): fixture | live (Prometheus + Loki + Tempo)
+  adapter: fixture

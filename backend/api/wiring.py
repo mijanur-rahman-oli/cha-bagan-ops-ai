@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Union
 
 from backend.adapters.config.settings import SloConfigProvider, load_env, load_yaml
 from backend.adapters.reasoning.fault_adapter import FaultReasoning
@@ -31,12 +31,20 @@ from backend.core.services.incident_service import IncidentService
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_YAML = ROOT / "config" / "agent.yaml"
 
+if TYPE_CHECKING:
+    from backend.adapters.storage.postgres_store import PostgresAuditStore
+
+    Store = Union[MemoryAuditStore, PostgresAuditStore]
+else:
+    Store = Any
+
 
 @dataclass
 class Container:
     service: IncidentService
     telemetry: FixtureTelemetry
-    store: MemoryAuditStore
+    store: Store
+    storage_name: str
     slo: SloConfigProvider
     reading: str
     reasoning_name: str
@@ -66,6 +74,23 @@ def _reasoning(agent: dict) -> tuple[str, Reasoning]:
     raise ValueError(f"unknown reasoning adapter {name!r} (rules | llm | fault)")
 
 
+def _storage(instance: str) -> tuple[str, Store]:
+    """STORAGE_ADAPTER=postgres|memory. Unset: postgres when DATABASE_URL is a PostgreSQL URL, else memory."""
+    url = os.getenv("DATABASE_URL", "").strip()
+    is_pg = url.startswith(("postgres://", "postgresql://"))
+    name = (os.getenv("STORAGE_ADAPTER") or ("postgres" if is_pg else "memory")).strip().lower()
+    if name == "memory":
+        return name, MemoryAuditStore()
+    if name == "postgres":
+        if not is_pg:
+            raise ValueError("STORAGE_ADAPTER=postgres needs DATABASE_URL=postgresql://user:pass@host:5432/db")
+        # Imported here so unit tests on the memory store do not need psycopg installed.
+        from backend.adapters.storage.postgres_store import PostgresAuditStore
+        return name, PostgresAuditStore(url, instance_id=instance,
+                                        lock_timeout_seconds=float(os.getenv("STORE_LOCK_TIMEOUT_SECONDS", "30")))
+    raise ValueError(f"unknown storage adapter {name!r} (postgres | memory)")
+
+
 def _agent_raw() -> dict[str, Any]:
     """Re-read on every call so edits to config/agent.yaml apply without a restart."""
     return load_yaml(AGENT_YAML) if AGENT_YAML.is_file() else {}
@@ -87,9 +112,11 @@ def _reference_time(telemetry: FixtureTelemetry, clock: Clock) -> Callable[[Inci
 
 
 def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | None = None,
-          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None) -> Container:
+          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None,
+          store: Store | None = None) -> Container:
     """Keyword overrides exist for tests and demos; production wiring comes from .env and config files.
-    `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same)."""
+    `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same).
+    `store` injects a storage adapter (tests share one PostgreSQL database between two containers this way)."""
     load_env(ROOT / ".env")
     if reasoning is not None:
         name, chosen = type(reasoning).__name__, reasoning
@@ -97,7 +124,11 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
         name, chosen = _reasoning(_agent_raw())
     telemetry = telemetry or FixtureTelemetry(ROOT / "fixtures")
     clock = clock or SystemClock()
-    store = MemoryAuditStore()
+    instance = os.getenv("INSTANCE_ID", "api-1")
+    if store is not None:
+        storage_name = "memory" if isinstance(store, MemoryAuditStore) else "postgres"
+    else:
+        storage_name, store = _storage(instance)
     notifier = LogNotification()
     slo = SloConfigProvider(Path(os.getenv("SLO_CONFIG") or ROOT / "config" / "slo.yaml"))
     service = IncidentService(telemetry, telemetry, telemetry, telemetry, chosen, notifier, store, clock, slo)
@@ -117,6 +148,6 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
     corrections = Corrections(store, clock)
     tools = CoreTools(store, clock, telemetry, telemetry, telemetry, telemetry, notifier, remediation)
     agent = AgentLoop(store, clock, agent_reasoning or chosen, tools, control, corrections, lambda: AgentPolicy.from_mapping(_agent_raw()))
-    return Container(service, telemetry, store, slo, os.getenv("FIXTURE_READING", "corrected"), name,
-                     os.getenv("INSTANCE_ID", "api-1"), cluster, saga, remediation, verification, workflow, control,
+    return Container(service, telemetry, store, storage_name, slo, os.getenv("FIXTURE_READING", "corrected"), name,
+                     instance, cluster, saga, remediation, verification, workflow, control,
                      corrections, agent)

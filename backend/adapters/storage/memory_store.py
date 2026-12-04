@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import copy
 import threading
-from typing import Sequence
+from contextlib import contextmanager
+from typing import Iterator, Sequence
 
 from backend.core.domain.models import HistoryEvent
 from backend.core.domain.state_machine import Incident
@@ -43,3 +44,15 @@ class MemoryAuditStore:
 
     def ping(self) -> bool:
         return True
+
+    @contextmanager
+    def exclusive(self, name: str) -> Iterator[None]:
+        """Same contract as PostgresAuditStore.exclusive; one process only, so one re-entrant lock is enough."""
+        with self._lock:
+            yield
+
+    def reset(self) -> None:
+        with self._lock:
+            self._incidents.clear()
+            self._events.clear()
+            self._sequence = 0

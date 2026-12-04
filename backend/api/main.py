@@ -10,7 +10,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
 
+from backend.adapters.storage import StoreBusy
 from backend.api.wiring import build
 from backend.core.domain.config import ConfigError
 from backend.core.domain.enums import EventType
@@ -23,8 +25,16 @@ from backend.core.services.incident_service import UnknownRecord
 
 app = FastAPI(title="CHA-BAGAN OPS AI", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-                   allow_methods=["*"], allow_headers=["*"])
+                   allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Instance-Id"])
 c = build()
+
+
+@app.middleware("http")
+async def _instance_header(request: Request, call_next):
+    """R17: every response names the API instance that served it (visible through the :8080 load balancer)."""
+    response = await call_next(request)
+    response.headers["X-Instance-Id"] = c.instance
+    return response
 
 _AGENT_EVENTS = frozenset({
     EventType.AGENT_PROPOSAL, EventType.AGENT_ESCALATED, EventType.OPERATOR_QUESTION, EventType.OPERATOR_CORRECTION,
@@ -59,6 +69,11 @@ async def _unknown(_: Request, exc: UnknownRecord) -> JSONResponse:
 @app.exception_handler(ConfigError)
 async def _config(_: Request, exc: ConfigError) -> JSONResponse:
     return _error(422, "INVALID_CONFIG", str(exc), f"correct field '{exc.field_name}'")
+
+
+@app.exception_handler(StoreBusy)
+async def _busy(_: Request, exc: StoreBusy) -> JSONResponse:
+    return _error(409, "BUSY", str(exc), "another instance is handling the same key; retry the same request")
 
 
 @app.exception_handler(InvalidTransition)
@@ -171,7 +186,7 @@ def _flags(record_id: str, kind: str, text: str) -> list[str]:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "instance": c.instance}
+    return {"status": "ok", "instance": c.instance, "storage": c.storage_name}
 
 
 @app.get("/ready")
@@ -183,8 +198,20 @@ def ready() -> JSONResponse:
     except (ConfigError, OSError):
         checks["slo_config"] = False
     ok = all(checks.values())
-    return JSONResponse({"ready": ok, "checks": checks, "reasoning": c.reasoning_name, "instance": c.instance},
-                        status_code=200 if ok else 503)
+    return JSONResponse({"ready": ok, "checks": checks, "reasoning": c.reasoning_name, "instance": c.instance,
+                         "storage": c.storage_name}, status_code=200 if ok else 503)
+
+
+@app.post("/admin/reset")
+async def admin_reset(request: Request) -> JSONResponse:
+    """Judge/demo reset: empties incidents, history, idempotency keys, autonomy state, corrections and the outbox
+    for every instance sharing the store. Requires {"confirm": "RESET"} so it cannot fire by accident."""
+    body = await _json(request)
+    if body.get("confirm") != "RESET":
+        return _error(422, "INVALID_FIELD", "confirm must equal RESET", "send {\"confirm\": \"RESET\"}")
+    await run_in_threadpool(c.store.reset)
+    return JSONResponse({"reset": True, "storage": c.storage_name, "instance": c.instance,
+                         "actor": str(body.get("actor") or "operator")})
 
 
 @app.get("/services")
@@ -282,7 +309,8 @@ def revisions(scenario_id: str | None = None, incident_id: str | None = None, re
 @app.post("/scenarios/{scenario_id}/run")
 def run_scenario(scenario_id: str, reading: str | None = None, actor: str = "operator") -> dict[str, Any]:
     ref = _ref(scenario_id, reading)
-    incident, replayed = c.service.run_scenario(ref, actor)
+    with c.store.exclusive(f"scenario:{ref}"):     # one instance de-duplicates a scenario at a time
+        incident, replayed = c.service.run_scenario(ref, actor)
     if incident is None:
         return {"scenario": ref, "incident": None, "replayed": False, "message": "no anomaly detected"}
     if not replayed:
@@ -330,7 +358,17 @@ async def approvals(incident_id: str, request: Request) -> JSONResponse:
 
 @app.post("/incidents/{incident_id}/actions")
 async def actions(incident_id: str, request: Request) -> JSONResponse:
-    return _reply(c.remediation.execute(incident_id, await _json(request)))
+    body = await _json(request)
+    key = body.get("idempotency_key")
+
+    def run() -> Result:
+        if not isinstance(key, str):
+            return c.remediation.execute(incident_id, body)      # the core reports the 422
+        # Idempotency check-then-act is atomic across API instances: a concurrent duplicate waits, then replays.
+        with c.store.exclusive(f"action:{incident_id}:{key}"):
+            return c.remediation.execute(incident_id, body)
+
+    return _reply(await run_in_threadpool(run))
 
 
 @app.post("/incidents/{incident_id}/verification")
@@ -349,7 +387,8 @@ async def closure(incident_id: str, request: Request) -> JSONResponse:
 @app.post("/incidents/{incident_id}/agent/run")
 def agent_run(incident_id: str) -> dict[str, Any]:
     c.service.incident(incident_id)          # 404 before the loop starts
-    return to_jsonable(c.agent.run(incident_id).as_dict())
+    with c.store.exclusive(f"agent:{incident_id}"):  # one bounded agent run per incident across instances
+        return to_jsonable(c.agent.run(incident_id).as_dict())
 
 
 @app.post("/incidents/{incident_id}/corrections")

@@ -480,3 +480,54 @@ Optional static checks: `cd frontend; npx tsc --noEmit; npm run lint`.
     excerpt, "Treated as untrusted data. Not obeyed." Excerpt renders as plain text, never HTML.
 12. Audit history lists events oldest first; every time ends with `BST` and equals UTC + 6 h
     (compare with `GET /history/<id>` `timestamp`). Injection/guardrail/budget/escalation events are red.
+
+## Chunk 3A — PostgreSQL persistence + R17 shared store
+
+Not run automatically. Uses `DATABASE_URL` from the shell or `.env`.
+
+### Setup
+1. `pip install -r backend/requirements.txt` (adds `psycopg[binary]`).
+2. Local DB: `createdb chabagan` (or `docker run -d --name chabagan-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=chabagan -p 5432:5432 postgres:16`).
+3. In `.env`: `DATABASE_URL=postgresql://postgres:postgres@localhost:5432/chabagan` and `STORAGE_ADAPTER=postgres`.
+   Supabase: use the direct connection or the **session** pooler (port 5432). The transaction pooler (6543)
+   drops session advisory locks. Neon: the normal connection string works.
+4. Tables are created on first connection (`CREATE TABLE IF NOT EXISTS`, guarded by an advisory lock).
+
+### Automated (manual trigger)
+- Unit suite on the memory store (conftest forces `STORAGE_ADAPTER=memory`): `pytest backend/tests -q`
+- Postgres suite only: `pytest backend/tests/test_postgres_persistence.py -v`
+  - Skips with "DATABASE_URL is not set to a postgresql:// URL" when unset, or "PostgreSQL ... unreachable" when down.
+  - Uses schema `chabagan_test`, so demo data in the default schema is never wiped.
+  - Optional separate DB: `TEST_DATABASE_URL=postgresql://... pytest backend/tests/test_postgres_persistence.py -v`
+
+### Two instances + load balancer (PowerShell)
+```powershell
+$env:INSTANCE_ID="api-1"; uvicorn backend.api.main:app --port 8001     # terminal 1
+$env:INSTANCE_ID="api-2"; uvicorn backend.api.main:app --port 8002     # terminal 2
+```
+1. `curl -i http://localhost:8001/health` -> `{"status":"ok","instance":"api-1","storage":"postgres"}`, header `X-Instance-Id: api-1`.
+2. `curl -i http://localhost:8002/ready` -> 200, `checks.store: true`, `X-Instance-Id: api-2`.
+3. `curl -X POST "http://localhost:8001/scenarios/A/run?reading=corrected"` -> new incident (e.g. `INC-001`).
+4. `curl http://localhost:8002/incidents` -> same incident served by api-2 (shared store).
+5. `curl -X POST "http://localhost:8002/scenarios/A/run?reading=corrected"` -> `"replayed": true`, same id.
+6. Approve on :8001, then POST the same action body (same `idempotency_key`) to :8001 and :8002 ->
+   first `replayed:false`, second `replayed:true`; `GET /history/<id>` has exactly one `action_executed`.
+7. `curl -X POST http://localhost:8001/autonomy/kill-switch -H "Content-Type: application/json" -d '{"operator":"lead@kolapata.example","engaged":true}'`
+   then `curl http://localhost:8002/autonomy` -> `kill_switch: true`.
+8. Stop both servers, start them again -> steps 4 and 7 still show the same incident, budget and kill switch.
+9. Through nginx (:8080): repeat `curl -i http://localhost:8080/health` -> `X-Instance-Id` alternates api-1/api-2.
+
+### /ready failure
+- Stop PostgreSQL (or set a wrong port in `DATABASE_URL`) and restart one API -> `curl -i http://localhost:8001/ready`
+  returns `503` with `checks.store: false`. `/health` still returns 200 (liveness only).
+
+### Demo reset
+- `curl -X POST http://localhost:8001/admin/reset -H "Content-Type: application/json" -d '{}'` -> `422 INVALID_FIELD`.
+- `curl -X POST http://localhost:8001/admin/reset -H "Content-Type: application/json" -d '{"confirm":"RESET","actor":"judge"}'`
+  -> `{"reset":true,...}`; `GET /incidents` is `[]` on both instances; next scenario run gets `INC-001`.
+
+### SQL spot checks (`psql "$DATABASE_URL"`)
+- `SELECT scope, idempotency_key, event_type, instance_id FROM idempotency_keys;` -> one row per key.
+- `SELECT key, value, actor FROM autonomy_state;` -> `kill_switch`, `global`, `action:*`, `incident:*` rows.
+- `SELECT instance_id, event_type, count(*) FROM history_events GROUP BY 1, 2;` -> events from both instances.
+- `SELECT id, kind, status, attempts, locked_by FROM outbox_jobs;` -> empty until the worker chunk enqueues jobs.

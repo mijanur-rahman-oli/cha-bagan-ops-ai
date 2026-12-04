@@ -77,7 +77,44 @@ function json(value: unknown): string {
 }
 
 function isRejected(step: AgentStep): boolean {
-  return (step.guardrail_decisions ?? []).some((d) => !d.passed);
+  const result = step.result ?? {};
+  return (step.guardrail_decisions ?? []).some((d) => !d.passed) || Boolean(result.refused_by || result.rejected_by);
+}
+
+/** Plain action phase for a step; the raw tool name is shown next to it. */
+function phaseOf(step: AgentStep): string {
+  const tool = step.tool;
+  if (step.source === "guardrail") return "guardrail_check";
+  if (!tool) return step.result?.rejected_by ? "guardrail_check" : "conclude";
+  if (/^(query_|get_|list_)/.test(tool)) return "observe";
+  if (tool === "propose_attribution") return "attribute";
+  if (tool === "open_revert_pr" || tool === "apply_simulated_action") return "execute";
+  return tool;
+}
+
+/** One line about what the tool returned (agent_loop.py CoreTools.call / _Act.result). */
+function outputSummary(step: AgentStep): string {
+  const r = step.result ?? {};
+  if (typeof r.reason === "string") return r.reason;
+  if (typeof r.error === "string") return r.error;
+  if (Array.isArray(r.rows)) return `${r.rows.length} rows returned${r.total !== undefined ? ` of ${String(r.total)}` : ""}`;
+  if (r.dry_run && typeof r.dry_run === "object") return "dry run done; operator asked to decide";
+  if (typeof r.note === "string") return r.note;
+  if (typeof r.question === "string") return r.question;
+  if (typeof r.asked === "string") return "question sent to the operator";
+  if (typeof r.summary === "string") return r.summary;
+  if (typeof r.result === "string") return r.result;
+  const keys = Object.keys(r);
+  return keys.length ? `returned ${keys.join(", ")}` : "no output";
+}
+
+function BudgetStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex flex-col rounded-md border border-border px-3 py-2">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <span className="font-mono text-lg">{value}</span>
+    </div>
+  );
 }
 
 function bst(e: HistoryEvent): string {
@@ -315,6 +352,8 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
 
   const level = killSwitch ? "L0" : traj?.autonomy ?? incident.autonomy;
   const usage = run?.usage ?? {};
+  const usedSteps = usage.steps ?? steps.length;
+  const usedCalls = usage.tool_calls ?? steps.reduce((n, s) => n + (s.tool_called ?? 0), 0);
 
   return (
     <div className="flex flex-col gap-4">
@@ -352,6 +391,12 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
             )}
           </div>
 
+          <div className="grid gap-2 sm:grid-cols-3" aria-label="Budget usage">
+            <BudgetStat label={run ? "Steps (budget used)" : "Steps (from trajectory)"} value={String(usedSteps)} />
+            <BudgetStat label={run ? "Tool calls (budget used)" : "Tool calls (from trajectory)"} value={String(usedCalls)} />
+            <BudgetStat label="Autonomy level" value={level} />
+          </div>
+
           {runError && <ApiErrorAlert error={runError} />}
 
           {run && (
@@ -361,7 +406,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                 <Badge variant="outline" className={outcomeClass(run.outcome)}>
                   {run.outcome}
                 </Badge>
-                {(["steps", "tool_calls", "tokens", "max_plan_repeats"] as const).map((k) =>
+                {(["tokens", "max_plan_repeats"] as const).map((k) =>
                   usage[k] !== undefined ? (
                     <Badge key={k} variant="secondary" className="font-mono">
                       {k}: {String(usage[k])}
@@ -416,7 +461,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center justify-between gap-2">
-            <span>Agent trajectory ({steps.length} steps)</span>
+            <span>Agent Actions &amp; Trajectory ({steps.length} steps)</span>
             <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading} aria-label="Refresh trajectory">
               <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
             </Button>
@@ -424,14 +469,24 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
         </CardHeader>
         <CardContent>
           {steps.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No agent steps yet, run the bounded agent</p>
+            <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-leaf/40 bg-leaf/5 px-4 py-10 text-center">
+              <Bot className="size-8 text-leaf" aria-hidden />
+              <p className="text-base font-medium">No agent actions yet</p>
+              <p className="max-w-md text-sm text-muted-foreground">
+                Run the bounded agent to see each action it takes and whether the guardrails allowed or blocked it.
+              </p>
+              <Button size="lg" onClick={() => void runAgent()} disabled={busy}>
+                {busy ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}
+                {busy ? "Running…" : "Run Bounded Agent"}
+              </Button>
+            </div>
           ) : (
             <ScrollArea className="[&_[data-slot=scroll-area-viewport]]:max-h-[640px]">
             <ol className="relative ml-2 flex flex-col gap-4 border-l border-border pl-5 pr-4">
-              {steps.map((s) => {
+              {steps.map((s, position) => {
                 const rejected = isRejected(s);
                 return (
-                  <li key={`${s.index}-${s.input_digest}`} className="relative">
+                  <li key={`${position}-${s.index}-${s.input_digest}`} className="relative">
                     <span
                       className={cn(
                         "absolute top-3 -left-[27px] size-3 rounded-full border-2 border-background",
@@ -446,9 +501,22 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                       )}
                     >
                       <div className="flex flex-wrap items-center gap-2 text-sm">
-                        <span className="font-mono text-xs text-muted-foreground">#{s.index}</span>
+                        <span className="font-mono font-medium">Step {s.index}</span>
+                        <Badge variant="secondary" className="font-mono">
+                          {phaseOf(s)}
+                        </Badge>
+                        <Badge
+                          variant="outline"
+                          className={cn(
+                            "font-medium",
+                            rejected ? "border-bad/40 bg-bad/10 text-bad" : "border-leaf/30 bg-leaf/10 text-leaf",
+                          )}
+                        >
+                          {rejected ? <X className="size-3" /> : <Check className="size-3" />}
+                          {rejected ? "BLOCKED" : "ALLOWED"}
+                        </Badge>
+                        <span className="font-mono text-xs">{s.tool ?? "plan"}</span>
                         <Badge variant="outline">{s.source}</Badge>
-                        <span className="font-mono">{s.tool ?? "plan"}</span>
                         <Badge variant="outline" className={outcomeClass(s.outcome)}>
                           {s.outcome}
                         </Badge>
@@ -459,7 +527,11 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                           {s.duration_ms} ms · {s.tokens} tok · {s.adapter}
                         </span>
                       </div>
-                      {s.reasoning_summary && <p className="text-xs">{s.reasoning_summary}</p>}
+                      {s.reasoning_summary && <p className="text-sm">{s.reasoning_summary}</p>}
+                      <p className="break-words text-xs">
+                        <span className="text-muted-foreground">Output: </span>
+                        {outputSummary(s)}
+                      </p>
                       {s.guardrail_decisions?.length > 0 && (
                         <div className="flex flex-wrap gap-1">
                           {s.guardrail_decisions.map((d, i) => (
@@ -491,6 +563,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                       <div className="flex flex-wrap gap-4">
                         <JsonBlock label="args" value={s.args} />
                         <JsonBlock label="result" value={s.result} />
+                        <JsonBlock label="raw step" value={s} />
                         {Object.keys(s.bound_keys ?? {}).length > 0 && <JsonBlock label="bound keys" value={s.bound_keys} />}
                       </div>
                     </div>

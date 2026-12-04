@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import Link from "next/link";
 import { Activity, House, OctagonX, Play, Power, RefreshCw, RotateCcw } from "lucide-react";
 
@@ -9,6 +9,7 @@ import AttributeTab from "@/components/AttributeTab";
 import LearnTab from "@/components/LearnTab";
 import ObserveTab from "@/components/ObserveTab";
 import PlatformHealthSheet from "@/components/PlatformHealthSheet";
+import ReasoningBadge from "@/components/ReasoningBadge";
 import RemediateTab from "@/components/RemediateTab";
 import ServicesSheet from "@/components/ServicesSheet";
 import { ThemeToggle } from "@/components/ThemeToggle";
@@ -65,6 +66,13 @@ const ROLE_LABEL: Record<Role, string> = {
   "service-owner": "Service owner",
   "engineering-manager": "Engineering manager",
 };
+/** One line under the role switcher: what this role is here to do (descriptive; the API does not gate by role). */
+const ROLE_HINT: Record<Role, string> = {
+  "sre-oncall": "Triage, approve and execute L1–L2 remediations.",
+  "platform-engineer": "Owns autonomy caps, kill switch and platform health.",
+  "service-owner": "Confirms or corrects attribution for owned services.",
+  "engineering-manager": "Read-mostly: PIR, calibration and audit review.",
+};
 const LEVELS: AutonomyLevel[] = ["L0", "L1", "L2", "L3"];
 const POLL_MS = 10_000;
 
@@ -82,6 +90,13 @@ const STATUSES: Status[] = [
   "ESCALATED",
 ];
 const ALL = "all";
+
+// Memoized so sidebar collapse/expand (state inside SidebarProvider) never re-renders tabs or Recharts.
+const ObserveTabMemo = memo(ObserveTab);
+const AttributeTabMemo = memo(AttributeTab);
+const RemediateTabMemo = memo(RemediateTab);
+const AgentHistoryTabMemo = memo(AgentHistoryTab);
+const LearnTabMemo = memo(LearnTab);
 
 type HealthState = { state: "unknown" | "ok" | "down"; instance?: string; db?: string };
 type ReadyState = { state: "unknown" | "ready" | "not-ready"; checks: Record<string, boolean>; reasoning?: string };
@@ -114,8 +129,10 @@ export default function ConsolePage() {
   const [levelBusy, setLevelBusy] = useState(false);
   const [levelScope, setLevelScope] = useState<LevelScope>("incident");
   const [notice, setNotice] = useState<Notice>(null);
+  const [tab, setTab] = useState("observe");
   const activeIdRef = useRef<string | null>(null);
 
+  const goRemediate = useCallback(() => setTab("remediate"), []);
   const showError = useCallback((title: string, text: string) => setNotice({ kind: "error", title, text }), []);
 
   const loadHealth = useCallback(async () => {
@@ -331,7 +348,7 @@ export default function ConsolePage() {
   return (
     <TooltipProvider>
       <SidebarProvider style={{ "--sidebar-width": "17rem" } as CSSProperties}>
-        <Sidebar>
+        <Sidebar className="h-svh overflow-hidden">
           <SidebarHeader className="h-12 flex-row items-center gap-2 border-b border-sidebar-border px-4">
             <Link
               href="/"
@@ -343,7 +360,7 @@ export default function ConsolePage() {
             </Link>
           </SidebarHeader>
 
-          <SidebarContent className="overflow-hidden">
+          <SidebarContent className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {/* Only the incident list scrolls; replay groups and the footer stay pinned below it. */}
             <SidebarGroup className="min-h-0 flex-1 overflow-hidden">
               <SidebarGroupLabel>
@@ -456,7 +473,7 @@ export default function ConsolePage() {
                 </Select>
                 <Button size="sm" disabled={running !== null} onClick={() => void runScenario(pick)}>
                   {running === pick ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
-                  Run
+                  {running === pick ? "Running…" : "Run"}
                 </Button>
               </SidebarGroupContent>
             </SidebarGroup>
@@ -483,14 +500,14 @@ export default function ConsolePage() {
                   title="POST /scenarios/{id}/run?reading=advanced"
                 >
                   {running === pick2 ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
-                  Run
+                  {running === pick2 ? "Running…" : "Run"}
                 </Button>
               </SidebarGroupContent>
             </SidebarGroup>
           </SidebarContent>
 
-          <SidebarFooter className="shrink-0 gap-3 border-t border-sidebar-border p-4">
-            <div className="flex flex-col gap-2">
+          <SidebarFooter className="shrink-0 gap-2 border-t border-sidebar-border p-3">
+            <div className="flex flex-col gap-1.5">
               <span className="text-xs text-faint">Acting as</span>
               <Select value={role} onValueChange={(v) => v && setRole(v as Role)}>
                 <SelectTrigger size="sm" className="w-full" aria-label="Role">
@@ -504,9 +521,12 @@ export default function ConsolePage() {
                   ))}
                 </SelectContent>
               </Select>
+              <p className="truncate text-[11px] leading-4 text-faint" title={ROLE_HINT[role]}>
+                {ROLE_HINT[role]}
+              </p>
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs text-faint">Autonomy cap</span>
                 <span className="font-mono text-xs text-faint" title="Effective default level">
@@ -558,8 +578,8 @@ export default function ConsolePage() {
               onClick={() => void resetDemo()}
               title="POST /admin/reset"
             >
-              <RotateCcw className={cn("size-4", resetBusy && "animate-spin")} aria-hidden />
-              Reset demo
+              {resetBusy ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <RotateCcw className="size-4" aria-hidden />}
+              {resetBusy ? "Resetting…" : "Reset demo"}
             </Button>
           </SidebarFooter>
         </Sidebar>
@@ -689,6 +709,7 @@ export default function ConsolePage() {
                     <Badge variant="outline" className={STATUS_CLASS[active.status]}>
                       {active.status}
                     </Badge>
+                    <ReasoningBadge reasoning={active.reasoning} />
                   </div>
                   <h1 className="text-xl leading-7 font-medium text-balance">{active.summary}</h1>
                   <p className="font-mono text-xs text-faint">
@@ -697,7 +718,7 @@ export default function ConsolePage() {
                   {active.severity_reason && <p className="text-sm text-muted-foreground">{active.severity_reason}</p>}
                 </section>
 
-                <Tabs defaultValue="observe" className="flex-1 gap-6">
+                <Tabs value={tab} onValueChange={(v) => setTab(String(v))} className="flex-1 gap-6">
                   <TabsList variant="line" className="w-full justify-start border-b border-border">
                     <TabsTrigger value="observe" className="flex-none px-3">Observe</TabsTrigger>
                     <TabsTrigger value="attribute" className="flex-none px-3">Attribute</TabsTrigger>
@@ -706,16 +727,30 @@ export default function ConsolePage() {
                     <TabsTrigger value="learn" className="flex-none px-3">Learn &amp; PIR</TabsTrigger>
                   </TabsList>
                   <TabsContent value="observe">
-                    <ObserveTab incident={active} role={role} onRecomputed={handleRecomputed} onError={showError} />
+                    <ObserveTabMemo incident={active} role={role} onRecomputed={handleRecomputed} onError={showError} />
                   </TabsContent>
                   <TabsContent value="attribute">
-                    <AttributeTab key={active.id} incident={active} role={role} onChanged={refreshActive} onError={showError} />
+                    <AttributeTabMemo
+                      key={active.id}
+                      incident={active}
+                      role={role}
+                      onChanged={refreshActive}
+                      onError={showError}
+                      onGoRemediate={goRemediate}
+                    />
                   </TabsContent>
                   <TabsContent value="remediate">
-                    <RemediateTab key={active.id} incident={active} role={role} onChanged={refreshActive} onError={showError} />
+                    <RemediateTabMemo
+                      key={active.id}
+                      incident={active}
+                      role={role}
+                      onRoleChange={setRole}
+                      onChanged={refreshActive}
+                      onError={showError}
+                    />
                   </TabsContent>
                   <TabsContent value="agent">
-                    <AgentHistoryTab
+                    <AgentHistoryTabMemo
                       key={active.id}
                       incident={active}
                       role={role}
@@ -725,7 +760,7 @@ export default function ConsolePage() {
                     />
                   </TabsContent>
                   <TabsContent value="learn">
-                    <LearnTab key={active.id} incident={active} role={role} onError={showError} />
+                    <LearnTabMemo key={active.id} incident={active} role={role} onError={showError} />
                   </TabsContent>
                 </Tabs>
               </>

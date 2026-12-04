@@ -729,7 +729,7 @@ curl.exe http://localhost:8001/platform/observability
 #   degraded_mode: true, degraded_label "DEGRADED (read-only): otel-collector unreachable ..."
 #   meta_otel.exporter "no-op until Collector returns"; after 90 s telemetry_quality_gaps has collector_outage
 docker compose -f stack/docker-compose.yml stop loki
-curl.exe -X POST "http://localhost:8001/admin/reset"; curl.exe -X POST "http://localhost:8001/scenarios/I/run?reading=advanced"
+curl.exe -X POST "http://localhost:8001/admin/reset" -H "Content-Type: application/json" -d '{\"confirm\":\"RESET\"}'; curl.exe -X POST "http://localhost:8001/scenarios/I/run?reading=advanced"
 #   still 200, same verdict; telemetry.backends.loki.source "fixture-fallback (degraded)"
 docker compose -f stack/docker-compose.yml start loki   # breaker half-opens after 30 s, source returns to "live"
 ```
@@ -798,3 +798,65 @@ cd frontend; Copy-Item .env.example .env.local; npm run dev   # PORT=5173 matche
 2. Scrolling inside the Incidents list moves only the list. The Part I / Part II replay rows and the footer (Acting as, Autonomy cap, Reset demo) stay visible and never overlap the list.
 3. Reduce the browser height to ~700 px: the list shrinks and scrolls; the controls stay pinned.
 4. Collapse/expand the sidebar and check a mobile width (sheet sidebar): no overlap.
+
+### LLM reasoning from `.env` (manual)
+Set in `.env`: `REASONING_ADAPTER=llm`, `AI_PROVIDER=gemini`, `GEMINI_API_KEY=<your key>` (`AI_MODEL` empty = `gemini-2.5-flash`). The loader tolerates a UTF-8 BOM, CRLF, quotes and `export `; real env vars still win, so clear a stale `$env:REASONING_ADAPTER` first.
+```powershell
+# 1. restart the API so .env is re-read (memory store => fresh INC id, no replayed incident)
+Remove-Item Env:REASONING_ADAPTER -ErrorAction SilentlyContinue; $env:STORAGE_ADAPTER="memory"; uvicorn backend.api.main:app --port 8001
+# 2. run Scenario A and print the reasoning block
+curl.exe -s -X POST http://localhost:8001/scenarios/A/run | python -c "import sys,json; r=json.load(sys.stdin)['incident']['reasoning']; print(r['adapter'], r['accepted'], r['degraded'], r.get('rejection'))"
+```
+- Working key: `llm:gemini True False ...`.
+- Bad/missing key, timeout or outage: `rules (fallback from llm:gemini) ... True gemini HTTP 400: API key not valid...` (or `no API key configured for gemini`, `gemini timeout after 30s`). The API key never appears in the output.
+
+#### With Postgres storage: reset before re-testing
+`POST /scenarios/{id}/run` replays: if the store already holds a non-RESOLVED incident for that scenario, it returns `"replayed": true` and the stored incident, including its old `reasoning` block (for example `rules` from before you changed `.env`). A changed key or adapter is invisible until you clear the stored incidents.
+```powershell
+# 0. confirm wiring picked the LLM adapter (restart the API after editing .env)
+curl.exe -s http://localhost:8001/ready            # -> "reasoning": "llm", "storage": "postgres"
+# 1. clear stored incidents (body is mandatory; {} or no body -> 422 INVALID_FIELD)
+curl.exe -s -X POST http://localhost:8001/admin/reset -H "Content-Type: application/json" -d '{\"confirm\":\"RESET\",\"actor\":\"judge\"}'
+#    -> {"reset": true, "storage": "postgres", "instance": "api-1", "actor": "judge"}
+# 2. re-run and print the reasoning block
+curl.exe -s -X POST http://localhost:8001/scenarios/A/run | python -c "import sys,json; d=json.load(sys.stdin); r=d['incident']['reasoning']; print(d['replayed'], r['adapter'], r['accepted'], r['degraded'], r.get('rejection'))"
+```
+- Working key: `False llm:gemini True False ...`.
+- Failing key/outage: `False rules (fallback from llm:gemini) True True gemini HTTP 400: <provider message>` (key masked as `***` if echoed).
+- `True ...` in the first column means the reset did not run (or hit another database): repeat step 1.
+
+## Console polish — manual browser checks
+
+Open `http://localhost:3000/console` with the API running. Do not run build/test commands; check by hand.
+
+1. **Sidebar overflow and toggle.** Replay Part I scenarios A–H and Part II I–Q until the incident list overflows. Only the list scrolls. INC-003 and later rows never overlap the Replay (Part I / Part II) groups or the footer (role, autonomy, Reset demo). Collapse and expand the sidebar several times: the motion is near-instant, charts in Observe resize once at the end, and the DevTools Network tab shows no new requests per toggle.
+2. **Reasoning badge.** With `AI_PROVIDER` set and a valid key, open a new incident: the header and the Attribute tab show a green `AI · llm:<provider>` pill. With an invalid key, the pill is amber `Fallback · Rules`; hover shows the backend reason, and the Attribute tab also prints it on one line. With the rules adapter, the pill is slate `Rules`.
+3. **Record verdict.** On an ATTRIBUTED incident, open Learn & PIR and click `Confirm AI`: the button shows `Recording…`, then "Recorded correct", and the Attribution precision tile changes from "—" to a percentage without pressing Refresh. On a NEEDS_REVIEW incident, `Correct` is disabled and `Reject` records `abstain_wrong` (Correct abstention rate updates).
+4. **Remediate loading and errors.** Click `Approve` and `Execute Action`: each shows a spinner with `Approving…` / `Executing…` and all action buttons stay disabled until the response arrives. Execute a gated step without approval: a red dismissible banner shows the 409 reason; `×` closes it.
+5. **Role hint and sidebar actions.** Switch the "Acting as" role: the one-line hint under it changes (for example, SRE on-call: "Triage, approve and execute L1–L2 remediations."). Click `Run`: the button shows `Running…`. Click `Reset demo` and confirm: the button shows `Resetting…` until done.
+
+## Gemini default model: gemini-3.5-flash-lite
+
+Do not run these automatically; run by hand.
+1. Set `REASONING_ADAPTER=llm`, `AI_PROVIDER=gemini` and a valid `GEMINI_API_KEY`. Leave `AI_MODEL` empty (or set `AI_MODEL=gemini-3.5-flash-lite`). Restart the API.
+2. Reset stored incidents (see the Postgres reset steps above), then run a scenario and time it:
+```powershell
+Measure-Command { curl.exe -s -X POST http://localhost:8001/scenarios/A/run } | Select-Object TotalSeconds
+```
+3. Expected: reasoning adapter `llm:gemini`, `degraded` false, and the reply in about 2 seconds. `generationConfig` contains only `temperature: 0` and `responseMimeType: "application/json"`.
+4. If Gemini rejects the request, the incident falls back to `rules (fallback from llm:gemini)` with the provider error message.
+5. Evidence citations: run scenarios A–H and I–Q. Expected: every incident has `reasoning.accepted` true, and no `reasoning.rejection` contains `unknown evidence IDs`.
+
+## LLM failover: primary, backup LLM, rules (manual)
+
+Do not run these automatically; run by hand.
+1. Set `REASONING_ADAPTER=llm`, `AI_PROVIDER=groq`, an invalid `GROQ_API_KEY` and a valid `GEMINI_API_KEY` (optional: `AI_FALLBACK_PROVIDER=gemini` pins the backup). Restart the API, reset stored incidents (see the Postgres reset steps above), then run Scenario A. Expected: reasoning adapter `llm:gemini`, `degraded` false. Then make `GEMINI_API_KEY` invalid too, restart, reset and re-run. Expected: `rules (fallback from llm:groq, llm:gemini)`, `degraded` true, and `rejection` shows both provider errors with no API key in it.
+
+## Judging view: agent solution, GitOps rollback, agent actions (manual browser checks)
+
+API on :8001 and the frontend dev server running. Start with "Reset demo", then run Scenario A.
+
+1. **Solution card.** Role "SRE on-call". On Attribute, the "Agent solution" banner shows; "Go to Remediate" opens Remediate. "Agent Solution & Recommended Rollback" shows the headline, the red `-` / green `+` diff and the status row at "Pending Plan".
+2. **Read-only role.** Switch to "Engineering manager" on Remediate. The note appears, Reject and Escalate are disabled, and "Switch to SRE on-call" changes the sidebar role in one click.
+3. **Approve, execute, verify, close.** Generate a plan (status "Awaiting Approval"). "Run safety check (dry run)" colours the 8 guard pills. Click "Approve Rollback", then "Switch to Platform engineer" (two-person rule), then "Execute Rollback (GitOps PR)". The "Rollback & GitOps Saga Result" box shows PR, merge commit, saga steps and cluster change. Record verification (status "Verified"), then close (status "Closed"). If a guard refuses, expect a 409, red pills with reasons and no state change.
+4. **Agent actions.** Run a fresh scenario and open "Agent & history". The empty state shows "Run Bounded Agent". Click it: each step card shows the step number, action badge, ALLOWED or BLOCKED pill, output line and expandable raw JSON; the strip shows steps, tool calls and autonomy level.

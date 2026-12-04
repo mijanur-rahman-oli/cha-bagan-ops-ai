@@ -8,9 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Union
 
-from backend.adapters.config.settings import SloConfigProvider, load_env, load_yaml
+from backend.adapters.config.settings import SloConfigProvider, load_yaml
 from backend.adapters.reasoning.fault_adapter import FaultReasoning
-from backend.adapters.reasoning.llm_adapter import LlmReasoning, LlmSettings
+from backend.adapters.reasoning.llm_adapter import DEFAULT_MODELS, LlmReasoning, LlmSettings
 from backend.adapters.reasoning.rules_adapter import RulesReasoning
 from backend.adapters.remediation.git_pr_saga import GitPrSaga
 from backend.adapters.remediation.router import ChannelRouter
@@ -73,18 +73,50 @@ class Container:
     platform_raw: Callable[[], dict[str, Any]]    # config/agent.yaml `platform:` as written (own-SLO, dead-man's switch)
 
 
+def _load_dotenv(path: Path) -> None:
+    """Stdlib .env loader. Real environment variables (and pytest monkeypatch) win via setdefault.
+    Tolerates a UTF-8 BOM, CRLF line endings, `export KEY=...`, quotes and ` # inline` comments."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.split(" #", 1)[0].strip().strip("\r").strip().strip("\"'").strip()
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def _backup_reasoning(primary: str, timeout: float) -> Reasoning:
+    """Secondary LLM when another provider has its own key (AI_FALLBACK_PROVIDER pins which), else the rules.
+    The backup always uses its provider's default model, and never the generic AI_API_KEY."""
+    pinned = (os.getenv("AI_FALLBACK_PROVIDER") or "").strip().lower()
+    for provider in ([pinned] if pinned else DEFAULT_MODELS):
+        if provider == primary or provider not in DEFAULT_MODELS:
+            continue
+        key = (os.getenv(f"{provider.upper()}_API_KEY") or "").strip()
+        if key:
+            return LlmReasoning(LlmSettings(provider, key, "", timeout), RulesReasoning())
+    return RulesReasoning()
+
+
 def _reasoning(agent: dict) -> tuple[str, Reasoning]:
     section = agent.get("reasoning") or {}
-    name = os.getenv("REASONING_ADAPTER") or section.get("adapter", "rules")
+    name = (os.getenv("REASONING_ADAPTER") or section.get("adapter") or "rules").strip().lower()
     if name == "rules":
         return name, RulesReasoning()
     if name == "fault":
         return name, FaultReasoning(ROOT / "fixtures" / "agentic" / "llm-faults.json", os.getenv("FAULT_ID") or None)
     if name == "llm":
-        provider = os.getenv("AI_PROVIDER", "gemini").lower()
-        key = os.getenv(f"{provider.upper()}_API_KEY") or os.getenv("AI_API_KEY", "")
+        provider = (os.getenv("AI_PROVIDER") or "gemini").strip().lower()
+        key = (os.getenv(f"{provider.upper()}_API_KEY") or os.getenv("AI_API_KEY") or "").strip()
+        model = (os.getenv("AI_MODEL") or "").strip()
         timeout = float((section.get("llm") or {}).get("timeout_seconds", 30))
-        return name, LlmReasoning(LlmSettings(provider, key, os.getenv("AI_MODEL", ""), timeout), RulesReasoning())
+        return name, LlmReasoning(LlmSettings(provider, key, model, timeout), _backup_reasoning(provider, timeout))
     raise ValueError(f"unknown reasoning adapter {name!r} (rules | llm | fault)")
 
 
@@ -156,7 +188,7 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
     `store` injects a storage adapter (tests share one PostgreSQL database between two containers this way).
     `platform_clock` is the time platform alerts are judged at (default: wall clock, even when `clock` is fixed).
     `meta` injects the R13 self-telemetry emitter (default: OTEL_EXPORTER_OTLP_ENDPOINT, no-op when offline)."""
-    load_env(ROOT / ".env")
+    _load_dotenv(ROOT / ".env")
     if reasoning is not None:
         name, chosen = type(reasoning).__name__, reasoning
     else:

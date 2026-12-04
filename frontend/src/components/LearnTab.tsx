@@ -4,8 +4,9 @@
 //  (a) GET /calibration                                  attribution precision, correct abstention, evidence validity
 //  (b) GET /incidents/{id}/pir?format=json|markdown       Post-Incident Review, 1-click Copy Markdown
 //  (c) GET /platform/telemetry/quality?scenario_id=...    pipeline faults reported as explicit gaps
+//  (d) POST /incidents/{id}/corrections kind=verdict       1-click operator verdict, then GET /calibration again
 import { useCallback, useEffect, useState } from "react";
-import { Check, ClipboardCopy, FileText, RefreshCw } from "lucide-react";
+import { Check, ClipboardCopy, FileText, PencilLine, RefreshCw, ThumbsDown, ThumbsUp, X } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
 import CopyTextSheet, { copyText } from "@/components/CopyTextSheet";
@@ -13,6 +14,7 @@ import { GapRows } from "@/components/PlatformHealthSheet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -28,6 +30,7 @@ import type {
   Pir,
   Role,
   TelemetryQuality,
+  Verdict,
 } from "@/types/ops";
 
 interface LearnTabProps {
@@ -36,13 +39,143 @@ interface LearnTabProps {
   onError: (title: string, text: string) => void;
 }
 
-export default function LearnTab({ incident, onError }: LearnTabProps) {
+export default function LearnTab({ incident, role, onError }: LearnTabProps) {
+  // Bumped after each recorded verdict so the calibration card refetches immediately.
+  const [calibrationKey, setCalibrationKey] = useState(0);
+  const reloadCalibration = useCallback(() => setCalibrationKey((k) => k + 1), []);
   return (
     <div className="flex flex-col gap-6">
-      <CalibrationCard />
+      <VerdictCard incident={incident} role={role} onRecorded={reloadCalibration} />
+      <CalibrationCard reloadKey={calibrationKey} />
       <PirCard incident={incident} onError={onError} />
       <TelemetryQualityCard incident={incident} />
     </div>
+  );
+}
+
+// ------------------------------------------------------------------------------------------- (d) verdict
+
+type VerdictButton = "confirm" | "correct" | "reject";
+
+const VERDICT_BUSY_LABEL = "Recording…";
+
+/** Map an operator button to the backend's R14 label, given whether the engine named a cause or abstained. */
+function verdictFor(button: VerdictButton, attributed: boolean): Verdict {
+  if (button === "confirm") return attributed ? "correct" : "abstain_correct";
+  return attributed ? "incorrect" : "abstain_wrong";
+}
+
+function VerdictCard({ incident, role, onRecorded }: { incident: IncidentDetail; role: Role; onRecorded: () => void }) {
+  const decision = incident.attribution?.decision ?? null;
+  const attributed = decision === "ATTRIBUTED";
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState<VerdictButton | null>(null);
+  const [recorded, setRecorded] = useState<Verdict | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+
+  async function record(button: VerdictButton) {
+    const verdict = verdictFor(button, attributed);
+    const prefix = button === "correct" ? "operator corrected the attribution" : "";
+    const text = [prefix, note.trim()].filter(Boolean).join(": ");
+    setBusy(button);
+    setError(null);
+    const res = await api.corrections(incident.id, {
+      operator: role,
+      kind: "verdict",
+      after: { verdict },
+      ...(text ? { note: text } : {}),
+    });
+    setBusy(null);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setRecorded(verdict);
+    setNote("");
+    onRecorded();
+  }
+
+  const buttons: { id: VerdictButton; label: string; icon: typeof ThumbsUp; variant: "default" | "outline" | "destructive"; title: string }[] = [
+    {
+      id: "confirm",
+      label: "Confirm AI",
+      icon: ThumbsUp,
+      variant: "default",
+      title: attributed ? "verdict=correct: the named cause is right" : "verdict=abstain_correct: declining was right",
+    },
+    {
+      id: "correct",
+      label: "Correct",
+      icon: PencilLine,
+      variant: "outline",
+      title: attributed
+        ? "verdict=incorrect: the cause was wrong; put the right one in the note"
+        : "only for a named cause (the engine abstained)",
+    },
+    {
+      id: "reject",
+      label: "Reject",
+      icon: ThumbsDown,
+      variant: "destructive",
+      title: attributed ? "verdict=incorrect: the named cause is wrong" : "verdict=abstain_wrong: it should have named a cause",
+    },
+  ];
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Record verdict</CardTitle>
+        <CardDescription>
+          POST /incidents/{incident.id}/corrections kind=verdict · engine decision{" "}
+          <span className="font-mono">{decision ?? "none"}</span> · feeds calibration below
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {buttons.map((b) => {
+            const Icon = b.icon;
+            const isBusy = busy === b.id;
+            return (
+              <Button
+                key={b.id}
+                size="sm"
+                variant={b.variant}
+                title={b.title}
+                disabled={busy !== null || !decision || (b.id === "correct" && !attributed)}
+                onClick={() => void record(b.id)}
+              >
+                {isBusy ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <Icon className="size-4" aria-hidden />}
+                {isBusy ? VERDICT_BUSY_LABEL : b.label}
+              </Button>
+            );
+          })}
+          <Input
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder={attributed ? "optional note (e.g. the right cause)" : "optional note"}
+            aria-label="Verdict note"
+            maxLength={200}
+            className="h-8 min-w-48 flex-1"
+          />
+        </div>
+        {recorded && !error && (
+          <p className="flex items-center gap-1.5 text-xs text-leaf">
+            <Check className="size-3.5" aria-hidden />
+            Recorded <span className="font-mono">{recorded}</span> as {role}; calibration refreshed.
+          </p>
+        )}
+        {error && (
+          <div className="flex items-start gap-2">
+            <div className="min-w-0 flex-1">
+              <ApiErrorAlert error={error} />
+            </div>
+            <Button variant="ghost" size="icon-sm" onClick={() => setError(null)} aria-label="Dismiss error">
+              <X />
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -68,7 +201,7 @@ function MetricTile({ label, metric }: { label: string; metric: CalibrationMetri
   );
 }
 
-function CalibrationCard() {
+function CalibrationCard({ reloadKey }: { reloadKey: number }) {
   const [data, setData] = useState<Calibration | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(false);
@@ -87,7 +220,7 @@ function CalibrationCard() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, reloadKey]);
 
   return (
     <Card>

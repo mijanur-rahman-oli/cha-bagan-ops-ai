@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, GitCommitHorizontal, Pencil, XCircle } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
+import ReasoningBadge from "@/components/ReasoningBadge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ interface AttributeTabProps {
   role: Role;
   onChanged: () => void;
   onError: (title: string, text: string) => void;
+  onGoRemediate: () => void;
 }
 
 type Decision = "confirm" | "decline" | "override";
@@ -54,7 +56,7 @@ function ids(text: string): string[] {
   return text.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 }
 
-export default function AttributeTab({ incident, role, onChanged, onError }: AttributeTabProps) {
+export default function AttributeTab({ incident, role, onChanged, onError, onGoRemediate }: AttributeTabProps) {
   if (!incident) return null;
   const a = incident.attribution;
   if (!a) {
@@ -69,7 +71,29 @@ export default function AttributeTab({ incident, role, onChanged, onError }: Att
 
   return (
     <div className="flex flex-col gap-4">
+      {incident.reasoning && (
+        <div className="flex min-w-0 items-center gap-2 text-xs">
+          <span className="shrink-0 text-faint">Reasoning</span>
+          <ReasoningBadge reasoning={incident.reasoning} showNote />
+        </div>
+      )}
       {declined && <NeedsReview attribution={a} status={incident.status} />}
+      {!declined && a.object_kind && a.object_name && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-leaf/40 bg-leaf/10 px-3 py-2">
+          <span className="min-w-0 flex-1 truncate text-sm">
+            <span className="font-medium">Agent solution:</span>{" "}
+            {a.previous_value === null ? "recover " : "revert "}
+            <span className="font-mono">
+              {a.object_kind}/{a.object_name} {a.field}
+              {a.previous_value !== null && ` → ${a.previous_value}`}
+            </span>
+          </span>
+          <Button size="sm" onClick={onGoRemediate}>
+            Go to Remediate
+            <ArrowRight />
+          </Button>
+        </div>
+      )}
       <div className="grid gap-4 xl:grid-cols-5">
         <CauseCard attribution={a} className="xl:col-span-3" />
         <RuledOutCard attribution={a} className="xl:col-span-2" />
@@ -267,7 +291,7 @@ function recordLine(record: JsonObject | undefined): string | null {
 }
 
 function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records: JsonObject[] }) {
-  const byId = useMemo(() => new Map(records.map((r) => [String(r.id ?? ""), r])), [records]);
+  const byId = useMemo(() => new Map((Array.isArray(records) ? records : []).map((r) => [String(r?.id ?? ""), r])), [records]);
   return (
     <Card>
       <CardHeader>

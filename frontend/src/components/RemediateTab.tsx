@@ -4,16 +4,24 @@ import { useMemo, useState } from "react";
 import {
   ArrowUpRight,
   CheckCircle2,
+  ChevronRight,
   ClipboardList,
   Lock,
   Play,
+  RefreshCw,
   Repeat,
+  ShieldAlert,
   ShieldCheck,
   ThumbsDown,
   ThumbsUp,
+  X,
 } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
+import SafetyChain from "@/components/remediate/SafetyChain";
+import SagaResult from "@/components/remediate/SagaResult";
+import SolutionCard from "@/components/remediate/SolutionCard";
+import { READ_ONLY_ROLE, approvalsFrom } from "@/components/remediate/rollbackState";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,7 +29,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { api } from "@/lib/api";
+import { api, describeError } from "@/lib/api";
 import { AUTONOMY_CLASS, STATUS_CLASS, burn, pct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ApiResult, IncidentDetail, JsonObject, PlanStep, RecoveryPlan, Role, Status } from "@/types/ops";
@@ -29,6 +37,7 @@ import type { ApiResult, IncidentDetail, JsonObject, PlanStep, RecoveryPlan, Rol
 interface RemediateTabProps {
   incident: IncidentDetail | null;
   role: Role;
+  onRoleChange: (role: Role) => void;
   onChanged: () => void;
   onError: (title: string, text: string) => void;
 }
@@ -44,28 +53,18 @@ const CHANNEL_CLASS: Record<string, string> = {
 
 type Entry = { id: number; label: string; res: ApiResult<JsonObject> };
 
-/** Latest approval decision per action_id, read from the incident's audit history. */
-function approvalsFrom(incident: IncidentDetail): Record<string, { decision: string; actor: string; role: string }> {
-  const out: Record<string, { decision: string; actor: string; role: string }> = {};
-  for (const e of incident.history) {
-    if (e.event_type !== "approval_granted" && e.event_type !== "approval_rejected") continue;
-    const actionId = e.data.action_id;
-    if (typeof actionId !== "string") continue;
-    out[actionId] = {
-      decision: e.event_type === "approval_granted" ? "approved" : "rejected",
-      actor: e.actor,
-      role: String(e.data.role ?? ""),
-    };
-  }
-  return out;
-}
-
-export default function RemediateTab({ incident, role, onChanged, onError }: RemediateTabProps) {
+export default function RemediateTab({ incident, ...props }: RemediateTabProps) {
   if (!incident) return null;
-  return <Remediation incident={incident} role={role} onChanged={onChanged} onError={onError} />;
+  return <Remediation {...props} incident={incident} />;
 }
 
-function Remediation({ incident, role, onChanged, onError }: RemediateTabProps & { incident: IncidentDetail }) {
+function Remediation({
+  incident,
+  role,
+  onRoleChange,
+  onChanged,
+  onError,
+}: RemediateTabProps & { incident: IncidentDetail }) {
   const stored = incident.plans as unknown as RecoveryPlan[];
   const [created, setCreated] = useState<RecoveryPlan | null>(null);
   const plan: RecoveryPlan | null = created ?? stored[stored.length - 1] ?? null;
@@ -76,16 +75,18 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
     plan?.steps.find((s) => s.action_id === selectedId) ?? plan?.steps.find((s) => s.recommended) ?? plan?.steps[0] ?? null;
 
   const [note, setNote] = useState("");
-  const [dryRun, setDryRun] = useState(false);
   const [sent, setSent] = useState<Record<string, JsonObject>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [log, setLog] = useState<Entry[]>([]);
+  const [failure, setFailure] = useState<{ label: string; text: string } | null>(null);
   const approvals = useMemo(() => approvalsFrom(incident), [incident]);
 
   async function call(label: string, run: () => Promise<ApiResult<JsonObject>>): Promise<ApiResult<JsonObject>> {
     setBusy(label);
+    setFailure(null);
     const res = await run();
     setBusy(null);
+    if (!res.ok) setFailure({ label, text: describeError(res.error) });
     setLog((prev) => [{ id: Date.now() + Math.random(), label, res }, ...prev].slice(0, 8));
     if (!res.ok && res.error.status === 0) onError(`${label} failed`, res.error.message);
     if (res.ok) onChanged();
@@ -112,7 +113,7 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
     void call(`${decision} ${step.action_id}`, () => api.approve(incident.id, body));
   }
 
-  function actionBody(s: PlanStep, p: RecoveryPlan): JsonObject {
+  function actionBody(s: PlanStep, p: RecoveryPlan, dryRun: boolean): JsonObject {
     const body: JsonObject = {
       plan_id: p.plan_id,
       action_id: s.action_id,
@@ -127,11 +128,12 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
     return body;
   }
 
-  function execute() {
+  function execute(dryRun: boolean) {
     if (!step || !plan) return;
-    const body = actionBody(step, plan);
-    setSent((prev) => ({ ...prev, [step.action_id]: body }));
-    void call(`Execute ${step.action_id}${dryRun ? " (dry run)" : ""}`, () => api.executeAction(incident.id, body));
+    const body = actionBody(step, plan, dryRun);
+    if (!dryRun) setSent((prev) => ({ ...prev, [step.action_id]: body }));
+    const label = dryRun ? "Dry run" : "Execute";
+    void call(`${label} ${step.action_id}`, () => api.executeAction(incident.id, body));
   }
 
   function replay() {
@@ -143,8 +145,43 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
 
   const approval = step ? approvals[step.action_id] : undefined;
 
+  const approving = busy?.startsWith("approve ") ?? false;
+  const executing = busy?.startsWith("Execute ") ?? false;
+  const checking = busy?.startsWith("Dry run ") ?? false;
+
+  const readOnly = role === READ_ONLY_ROLE;
+  const approved = approval?.decision === "approved";
+  const canApprove = Boolean(step?.needs_approval && step.approver_roles.includes(role));
+  /** ApprovalGuard refuses an approver who also executes. */
+  const ownApproval = Boolean(step?.needs_approval && approved && approval?.actor === role);
+  const executeBlock = readOnly
+    ? "Engineering manager is read-only."
+    : step?.needs_approval && !approved
+      ? "Approval is required before execution."
+      : ownApproval
+        ? "Two-person rule: the approver cannot execute their own approval."
+        : null;
+
+  const isRollback = step?.rung === "roll_back";
+  const approveLabel = isRollback ? "Approve Rollback" : `Approve ${step?.rung ?? ""}`;
+  const executeLabel = isRollback
+    ? `Execute Rollback${step?.channel === "gitops" ? " (GitOps PR)" : ""}`
+    : `Execute ${step?.rung ?? ""}`;
+
   return (
     <div className="flex flex-col gap-4">
+      {failure && (
+        <Alert variant="destructive" role="alert">
+          <AlertTitle>{failure.label} failed</AlertTitle>
+          <AlertDescription className="flex items-start justify-between gap-4">
+            <span className="break-all font-mono text-xs">{failure.text}</span>
+            <Button variant="ghost" size="icon-sm" onClick={() => setFailure(null)} aria-label="Dismiss error">
+              <X />
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+      <SolutionCard incident={incident} plan={plan} role={role} onRoleChange={onRoleChange} />
       {/* ------------------------------------------------------------ plan */}
       <Card>
         <CardHeader>
@@ -212,7 +249,9 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
                       aria-pressed={selected}
                     >
                       <span className="w-5 text-right font-mono text-xs text-muted-foreground">{i + 1}.</span>
-                      <span className="font-mono text-sm">{s.rung}</span>
+                      <Badge variant="secondary" className="font-mono uppercase">
+                        {s.rung}
+                      </Badge>
                       {s.action !== s.rung && <span className="font-mono text-xs text-muted-foreground">({s.action})</span>}
                       <Badge variant="outline" className={CHANNEL_CLASS[s.channel]}>
                         {s.channel}
@@ -262,81 +301,100 @@ function Remediation({ incident, role, onChanged, onError }: RemediateTabProps &
 
       {/* ------------------------------------------------------------ approve + execute */}
       {plan && step && (
-        <div className="grid gap-4 xl:grid-cols-2">
-          <Card>
-            <CardHeader>
-              <CardTitle>Approval — {step.action_id}</CardTitle>
-              <CardDescription>
-                POST /approvals as approver <span className="font-mono">{role}</span>. Allowed roles:{" "}
-                <span className="font-mono">{step.approver_roles.length ? step.approver_roles.join(", ") : "not required"}</span>
-                .
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              <p className="text-xs text-muted-foreground">
-                Current:{" "}
-                {approval ? (
-                  <span className="font-mono text-foreground">
-                    {approval.decision} by {approval.actor} ({approval.role})
-                  </span>
-                ) : (
-                  <span className="font-mono">{step.needs_approval ? "awaiting approval" : "no approval needed"}</span>
-                )}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={() => decide("approve")} disabled={busy !== null}>
-                  <ThumbsUp />
-                  Approve
-                </Button>
-                <Button variant="destructive" onClick={() => decide("reject")} disabled={busy !== null}>
-                  <ThumbsDown />
-                  Reject
-                </Button>
-                <Button variant="outline" onClick={() => decide("escalate")} disabled={busy !== null}>
-                  <ArrowUpRight />
-                  Escalate
-                </Button>
-              </div>
-            </CardContent>
-          </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2">
+              <ShieldAlert className="size-4" aria-hidden />
+              Rollback execution
+              <Badge variant="secondary" className="font-mono text-sm uppercase">
+                {step.rung}
+              </Badge>
+              <span className="font-mono text-sm font-normal text-muted-foreground">
+                {step.target} · {step.channel} · {step.action_id}
+              </span>
+            </CardTitle>
+            <CardDescription>
+              Approve, then execute. The safety chain runs outside the LLM and may refuse with 409. Approvals expire
+              after 10 minutes.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <SafetyChain incident={incident} step={step} />
 
-          <Card>
-            <CardHeader>
-              <CardTitle>Execute — {step.rung}</CardTitle>
-              <CardDescription>
-                POST /actions with idempotency_key <span className="font-mono">{step.suggested_idempotency_key}</span>.
-                The safety chain runs outside the LLM and may refuse with 409.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              <label className="flex items-center gap-2 text-xs">
-                <Switch checked={dryRun} onCheckedChange={setDryRun} aria-label="Dry run" />
-                Dry run (no side effect)
-              </label>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={execute} disabled={busy !== null}>
-                  <Play />
-                  Execute Action
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={replay}
-                  disabled={busy !== null || !sent[step.action_id]}
-                  title={sent[step.action_id] ? "resend the identical body" : "execute once first"}
-                >
-                  <Repeat />
-                  Test Idempotent Replay
-                </Button>
-              </div>
-              {sent[step.action_id] && (
-                <code className="block truncate text-xs text-muted-foreground">
-                  {JSON.stringify(sent[step.action_id])}
-                </code>
+            <p className="text-xs text-muted-foreground">
+              Approval:{" "}
+              {approval ? (
+                <span className="font-mono text-foreground">
+                  {approval.decision} by {approval.actor} ({approval.role})
+                </span>
+              ) : (
+                <span className="font-mono">{step.needs_approval ? "awaiting approval" : "no approval needed"}</span>
               )}
-            </CardContent>
-          </Card>
-        </div>
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {step.needs_approval && (
+                <Button size="lg" onClick={() => decide("approve")} disabled={busy !== null || !canApprove || approved}>
+                  {approving ? <RefreshCw className="animate-spin" aria-hidden /> : <ThumbsUp />}
+                  {approving ? "Approving…" : approved ? "Approved" : approveLabel}
+                </Button>
+              )}
+              {step.needs_approval && <ChevronRight className="size-4 text-faint" aria-hidden />}
+              <Button size="lg" onClick={() => execute(false)} disabled={busy !== null || executeBlock !== null}>
+                {executing ? <RefreshCw className="animate-spin" aria-hidden /> : <Play />}
+                {executing ? "Executing…" : executeLabel}
+              </Button>
+            </div>
+
+            {executeBlock && (
+              <div className="flex flex-wrap items-center gap-3 text-xs text-warn">
+                <span>{executeBlock}</span>
+                {ownApproval && (
+                  <Button size="sm" onClick={() => onRoleChange("platform-engineer")}>
+                    Switch to Platform engineer
+                  </Button>
+                )}
+                {readOnly && (
+                  <Button size="sm" onClick={() => onRoleChange("sre-oncall")}>
+                    Switch to SRE on-call
+                  </Button>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2 border-t border-border pt-3">
+              <Button variant="outline" onClick={() => execute(true)} disabled={busy !== null}>
+                {checking ? <RefreshCw className="animate-spin" aria-hidden /> : <ShieldCheck />}
+                {checking ? "Checking…" : "Run safety check (dry run)"}
+              </Button>
+              <Button variant="destructive" onClick={() => decide("reject")} disabled={busy !== null || readOnly}>
+                <ThumbsDown />
+                Reject
+              </Button>
+              <Button variant="outline" onClick={() => decide("escalate")} disabled={busy !== null || readOnly}>
+                <ArrowUpRight />
+                Escalate
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={replay}
+                disabled={busy !== null || !sent[step.action_id]}
+                title={sent[step.action_id] ? "resend the identical body" : "execute once first"}
+              >
+                <Repeat />
+                Test Idempotent Replay
+              </Button>
+            </div>
+            {sent[step.action_id] && (
+              <code className="block truncate text-xs text-muted-foreground">
+                {JSON.stringify(sent[step.action_id])}
+              </code>
+            )}
+          </CardContent>
+        </Card>
       )}
+
+      <SagaResult incident={incident} />
 
       {/* ------------------------------------------------------------ responses */}
       {log.length > 0 && (

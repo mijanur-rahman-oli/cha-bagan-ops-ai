@@ -1,0 +1,582 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  ClipboardList,
+  Lock,
+  Play,
+  Repeat,
+  ShieldCheck,
+  ThumbsDown,
+  ThumbsUp,
+} from "lucide-react";
+
+import ApiErrorAlert from "@/components/ApiErrorAlert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { api } from "@/lib/api";
+import { AUTONOMY_CLASS, STATUS_CLASS, burn, pct } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import type { ApiResult, IncidentDetail, JsonObject, PlanStep, RecoveryPlan, Role, Status } from "@/types/ops";
+
+interface RemediateTabProps {
+  incident: IncidentDetail | null;
+  role: Role;
+  onChanged: () => void;
+  onError: (title: string, text: string) => void;
+}
+
+/** Recovery ladder order (core/engines/safety_chain.py LADDER). */
+const RUNGS = ["retry_with_backoff", "refresh", "circuit_break", "fall_back", "roll_back", "quarantine", "escalate"];
+const AUTO_RUNG = "auto";
+
+const CHANNEL_CLASS: Record<string, string> = {
+  gitops: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+  cluster: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+};
+
+type Entry = { id: number; label: string; res: ApiResult<JsonObject> };
+
+/** Latest approval decision per action_id, read from the incident's audit history. */
+function approvalsFrom(incident: IncidentDetail): Record<string, { decision: string; actor: string; role: string }> {
+  const out: Record<string, { decision: string; actor: string; role: string }> = {};
+  for (const e of incident.history) {
+    if (e.event_type !== "approval_granted" && e.event_type !== "approval_rejected") continue;
+    const actionId = e.data.action_id;
+    if (typeof actionId !== "string") continue;
+    out[actionId] = {
+      decision: e.event_type === "approval_granted" ? "approved" : "rejected",
+      actor: e.actor,
+      role: String(e.data.role ?? ""),
+    };
+  }
+  return out;
+}
+
+export default function RemediateTab({ incident, role, onChanged, onError }: RemediateTabProps) {
+  if (!incident) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>No incident selected</CardTitle>
+          <CardDescription>Replay a scenario or pick an incident to plan its recovery.</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+  return <Remediation incident={incident} role={role} onChanged={onChanged} onError={onError} />;
+}
+
+function Remediation({ incident, role, onChanged, onError }: RemediateTabProps & { incident: IncidentDetail }) {
+  const stored = incident.plans as unknown as RecoveryPlan[];
+  const [created, setCreated] = useState<RecoveryPlan | null>(null);
+  const plan: RecoveryPlan | null = created ?? stored[stored.length - 1] ?? null;
+
+  const [startRung, setStartRung] = useState<string>(AUTO_RUNG);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const step: PlanStep | null =
+    plan?.steps.find((s) => s.action_id === selectedId) ?? plan?.steps.find((s) => s.recommended) ?? plan?.steps[0] ?? null;
+
+  const [note, setNote] = useState("");
+  const [dryRun, setDryRun] = useState(false);
+  const [sent, setSent] = useState<Record<string, JsonObject>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [log, setLog] = useState<Entry[]>([]);
+  const approvals = useMemo(() => approvalsFrom(incident), [incident]);
+
+  async function call(label: string, run: () => Promise<ApiResult<JsonObject>>): Promise<ApiResult<JsonObject>> {
+    setBusy(label);
+    const res = await run();
+    setBusy(null);
+    setLog((prev) => [{ id: Date.now() + Math.random(), label, res }, ...prev].slice(0, 8));
+    if (!res.ok && res.error.status === 0) onError(`${label} failed`, res.error.message);
+    if (res.ok) onChanged();
+    return res;
+  }
+
+  async function generatePlan() {
+    const body: JsonObject = { actor: role };
+    if (startRung !== AUTO_RUNG) body.start_rung = startRung;
+    if (note.trim()) body.note = note.trim();
+    const res = await call("Generate plan", () => api.createPlan(incident.id, body));
+    if (res.ok) {
+      setCreated(res.data as unknown as RecoveryPlan);
+      setSelectedId(null);
+    }
+  }
+
+  function decide(decision: "approve" | "reject" | "escalate") {
+    if (!step || !plan) return;
+    const body: JsonObject =
+      decision === "escalate"
+        ? { decision, actor: role, action_id: step.action_id, note: note.trim() || `escalated by ${role}` }
+        : { decision, approver: role, role, action_id: step.action_id, plan_id: plan.plan_id, note: note.trim() };
+    void call(`${decision} ${step.action_id}`, () => api.approve(incident.id, body));
+  }
+
+  function actionBody(s: PlanStep, p: RecoveryPlan): JsonObject {
+    const body: JsonObject = {
+      plan_id: p.plan_id,
+      action_id: s.action_id,
+      action: s.action,
+      target: s.target,
+      channel: s.channel,
+      actor: role,
+      idempotency_key: s.suggested_idempotency_key,
+      dry_run: dryRun,
+    };
+    if (s.rung === "roll_back" && s.revision_id) body.revert_of = s.revision_id;
+    return body;
+  }
+
+  function execute() {
+    if (!step || !plan) return;
+    const body = actionBody(step, plan);
+    setSent((prev) => ({ ...prev, [step.action_id]: body }));
+    void call(`Execute ${step.action_id}${dryRun ? " (dry run)" : ""}`, () => api.executeAction(incident.id, body));
+  }
+
+  function replay() {
+    if (!step) return;
+    const body = sent[step.action_id];
+    if (!body) return;
+    void call(`Replay ${String(body.idempotency_key)}`, () => api.executeAction(incident.id, body));
+  }
+
+  const approval = step ? approvals[step.action_id] : undefined;
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* ------------------------------------------------------------ plan */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex flex-wrap items-center gap-2">
+            <ClipboardList className="size-4" aria-hidden />
+            Recovery plan
+            {plan && <span className="font-mono text-sm font-normal text-muted-foreground">{plan.plan_id}</span>}
+            {plan && (
+              <span className="font-mono text-sm font-normal text-muted-foreground">
+                → {plan.target} · by {plan.created_by}
+              </span>
+            )}
+          </CardTitle>
+          <CardDescription>
+            Ordered recovery ladder from the attributed cause. Gated rungs need an approver; GitOps-owned targets roll
+            back through a revert PR.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+              Start rung
+              <Select value={startRung} onValueChange={(v) => v && setStartRung(String(v))}>
+                <SelectTrigger className="w-48 font-mono">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={AUTO_RUNG}>auto (from cause)</SelectItem>
+                  {RUNGS.map((r) => (
+                    <SelectItem key={r} value={r}>
+                      {r}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+            <label className="flex min-w-60 flex-1 flex-col gap-1.5 text-xs text-muted-foreground">
+              Note (plan / approval / escalation)
+              <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="optional" />
+            </label>
+            <Button onClick={() => void generatePlan()} disabled={busy !== null}>
+              <ClipboardList />
+              {busy === "Generate plan" ? "Generating…" : "Generate Recovery Plan"}
+            </Button>
+          </div>
+
+          {!plan ? (
+            <p className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
+              No plan yet. A plan needs an attributed cause (409 ATTRIBUTION_REQUIRED otherwise).
+            </p>
+          ) : (
+            <ol className="flex flex-col gap-2">
+              {plan.steps.map((s, i) => {
+                const a = approvals[s.action_id];
+                const selected = step?.action_id === s.action_id;
+                return (
+                  <li key={s.action_id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(s.action_id)}
+                      className={cn(
+                        "flex w-full flex-wrap items-center gap-2 rounded-md border border-border p-2.5 text-left transition-colors hover:bg-muted/60",
+                        selected && "border-sky-500/50 bg-muted",
+                      )}
+                      aria-pressed={selected}
+                    >
+                      <span className="w-5 text-right font-mono text-xs text-muted-foreground">{i + 1}.</span>
+                      <span className="font-mono text-sm">{s.rung}</span>
+                      {s.action !== s.rung && <span className="font-mono text-xs text-muted-foreground">({s.action})</span>}
+                      <Badge variant="outline" className={CHANNEL_CLASS[s.channel]}>
+                        {s.channel}
+                      </Badge>
+                      <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[s.autonomy])}>
+                        {s.autonomy}
+                      </Badge>
+                      {s.needs_approval ? (
+                        <Badge variant="outline" className="border-amber-500/40 bg-amber-500/15 text-amber-300">
+                          <Lock />
+                          approval: {s.approver_roles.join(" | ")}
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className="text-muted-foreground">
+                          no approval
+                        </Badge>
+                      )}
+                      {a && (
+                        <Badge
+                          variant="outline"
+                          className={
+                            a.decision === "approved"
+                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                              : "border-red-500/40 bg-red-500/15 text-red-300"
+                          }
+                        >
+                          {a.decision} by {a.actor}
+                        </Badge>
+                      )}
+                      {s.recommended && <Badge variant="secondary">recommended</Badge>}
+                      <span className="ml-auto font-mono text-xs text-muted-foreground">{s.target}</span>
+                      {s.rung === "roll_back" && s.field && (
+                        <span className="basis-full pl-7 font-mono text-xs text-muted-foreground">
+                          {s.field}: <span className="text-red-300">{s.from_value}</span> →{" "}
+                          <span className="text-emerald-300">{s.to_value}</span>
+                          {s.revision_id && ` · revert ${s.revision_id}`}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ------------------------------------------------------------ approve + execute */}
+      {plan && step && (
+        <div className="grid gap-4 xl:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>Approval — {step.action_id}</CardTitle>
+              <CardDescription>
+                POST /approvals as approver <span className="font-mono">{role}</span>. Allowed roles:{" "}
+                <span className="font-mono">{step.approver_roles.length ? step.approver_roles.join(", ") : "not required"}</span>
+                .
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3">
+              <p className="text-xs text-muted-foreground">
+                Current:{" "}
+                {approval ? (
+                  <span className="font-mono text-foreground">
+                    {approval.decision} by {approval.actor} ({approval.role})
+                  </span>
+                ) : (
+                  <span className="font-mono">{step.needs_approval ? "awaiting approval" : "no approval needed"}</span>
+                )}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => decide("approve")} disabled={busy !== null}>
+                  <ThumbsUp />
+                  Approve
+                </Button>
+                <Button variant="destructive" onClick={() => decide("reject")} disabled={busy !== null}>
+                  <ThumbsDown />
+                  Reject
+                </Button>
+                <Button variant="outline" onClick={() => decide("escalate")} disabled={busy !== null}>
+                  <ArrowUpRight />
+                  Escalate
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Execute — {step.rung}</CardTitle>
+              <CardDescription>
+                POST /actions with idempotency_key <span className="font-mono">{step.suggested_idempotency_key}</span>.
+                The safety chain runs outside the LLM and may refuse with 409.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3">
+              <label className="flex items-center gap-2 text-xs">
+                <Switch checked={dryRun} onCheckedChange={setDryRun} aria-label="Dry run" />
+                Dry run (no side effect)
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={execute} disabled={busy !== null}>
+                  <Play />
+                  Execute Action
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={replay}
+                  disabled={busy !== null || !sent[step.action_id]}
+                  title={sent[step.action_id] ? "resend the identical body" : "execute once first"}
+                >
+                  <Repeat />
+                  Test Idempotent Replay
+                </Button>
+              </div>
+              {sent[step.action_id] && (
+                <code className="block truncate text-[11px] text-muted-foreground">
+                  {JSON.stringify(sent[step.action_id])}
+                </code>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------ responses */}
+      {log.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Responses</CardTitle>
+            <CardDescription>Newest first. Refusals keep the prior state and are written to history.</CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            {log.map((e) => (
+              <div key={e.id} className="flex flex-col gap-1">
+                <span className="text-xs text-muted-foreground">{e.label}</span>
+                <ResultView res={e.res} />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* ------------------------------------------------------------ verify + close */}
+      <VerifyClose incident={incident} role={role} busy={busy} call={call} />
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------------------------------- response rendering
+
+function ResultView({ res }: { res: ApiResult<JsonObject> }) {
+  if (!res.ok) return <ApiErrorAlert error={res.error} />;
+  const b = res.data;
+  const replayed = b.replayed === true;
+  const status = (b.current_status ?? b.status) as Status | undefined;
+  const result = typeof b.result === "string" ? b.result : typeof b.decision === "string" ? b.decision : null;
+  const failed = result === "failed";
+
+  return (
+    <Alert
+      className={cn(
+        replayed
+          ? "border-sky-500/40 bg-sky-500/10"
+          : failed
+            ? "border-amber-500/40 bg-amber-500/10"
+            : "border-emerald-500/40 bg-emerald-500/10",
+      )}
+    >
+      {replayed ? <Repeat /> : <CheckCircle2 />}
+      <AlertTitle className="flex flex-wrap items-center gap-2">
+        <span className="font-mono">{res.status}</span>
+        {replayed ? (
+          <Badge variant="outline" className="border-sky-500/40 text-sky-300">
+            replayed: true — side effect not applied again
+          </Badge>
+        ) : (
+          <Badge variant="outline" className="text-muted-foreground">
+            replayed: false
+          </Badge>
+        )}
+        {result && <span className="font-mono">{result}</span>}
+        {b.dry_run === true && <Badge variant="outline">dry run</Badge>}
+        {status && STATUS_CLASS[status] && (
+          <Badge variant="outline" className={STATUS_CLASS[status]}>
+            {status}
+          </Badge>
+        )}
+      </AlertTitle>
+      <AlertDescription className="space-y-1">
+        {typeof b.plan_id === "string" && (
+          <p className="font-mono text-xs">
+            {b.plan_id} · {Array.isArray(b.steps) ? `${b.steps.length} steps` : ""}
+          </p>
+        )}
+        {typeof b.action_id === "string" && <p className="font-mono text-xs">action {b.action_id}</p>}
+        {typeof b.next_rung === "string" && (
+          <p className="text-xs">
+            Next rung: <span className="font-mono text-foreground">{b.next_rung}</span>
+          </p>
+        )}
+        {b.outcome !== undefined && (
+          <pre className="max-h-40 overflow-auto rounded-md bg-background/60 p-2 font-mono text-[11px]">
+            {JSON.stringify(b.outcome, null, 2)}
+          </pre>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+// ------------------------------------------------------------------------------------------- verification + closure
+
+function VerifyClose({ incident, role, busy, call }: {
+  incident: IncidentDetail;
+  role: Role;
+  busy: string | null;
+  call: (label: string, run: () => Promise<ApiResult<JsonObject>>) => Promise<ApiResult<JsonObject>>;
+}) {
+  const [causeRemoved, setCauseRemoved] = useState(true);
+  const [symptomResolved, setSymptomResolved] = useState(true);
+  const [liveValue, setLiveValue] = useState("");
+  const [postBurn, setPostBurn] = useState("");
+  const [recovery, setRecovery] = useState("");
+
+  const measured = liveValue.trim() !== "" || postBurn.trim() !== "";
+  const burnNumber = postBurn.trim() === "" ? undefined : Number(postBurn);
+  const burnInvalid = burnNumber !== undefined && (Number.isNaN(burnNumber) || burnNumber < 0);
+  const v = incident.verification;
+  const c = incident.closure;
+
+  function verify() {
+    const body: JsonObject = { actor: role };
+    if (measured) {
+      if (liveValue.trim()) body.live_value = liveValue.trim();
+      if (burnNumber !== undefined) body.post_burn_rate = burnNumber;
+    } else {
+      body.cause_removed = causeRemoved;
+      body.symptom_resolved = symptomResolved;
+    }
+    void call("Record verification", () => api.verify(incident.id, body));
+  }
+
+  function close() {
+    void call("Close incident", () => api.close(incident.id, { actor: role, recovery: recovery.trim() }));
+  }
+
+  return (
+    <div className="grid gap-4 xl:grid-cols-2">
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <ShieldCheck className="size-4" aria-hidden />
+            Verification
+          </CardTitle>
+          <CardDescription>
+            Both <span className="font-mono">cause_removed</span> and <span className="font-mono">symptom_resolved</span>{" "}
+            must hold. Only accepted while <span className="font-mono">VERIFYING</span>.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex flex-wrap gap-6 text-xs">
+            <label className="flex items-center gap-2">
+              <Switch checked={causeRemoved} onCheckedChange={setCauseRemoved} disabled={measured} aria-label="cause_removed" />
+              <span className="font-mono">cause_removed</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <Switch
+                checked={symptomResolved}
+                onCheckedChange={setSymptomResolved}
+                disabled={measured}
+                aria-label="symptom_resolved"
+              />
+              <span className="font-mono">symptom_resolved</span>
+            </label>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              or measured: live_value of the field
+              <Input className="font-mono" value={liveValue} onChange={(e) => setLiveValue(e.target.value)} />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+              post_burn_rate (×)
+              <Input
+                className="font-mono"
+                inputMode="decimal"
+                value={postBurn}
+                onChange={(e) => setPostBurn(e.target.value)}
+                aria-invalid={burnInvalid}
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={verify} disabled={busy !== null || burnInvalid}>
+              <ShieldCheck />
+              Record Verification
+            </Button>
+            {measured && <span className="text-xs text-muted-foreground">sending measured values; switches ignored</span>}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            On record:{" "}
+            {v ? (
+              <span className="font-mono text-foreground">
+                cause_removed={String(v.cause_removed)} · symptom_resolved={String(v.symptom_resolved)} · {v.actor} ·{" "}
+                {v.at_display}
+              </span>
+            ) : (
+              "none"
+            )}
+          </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex flex-wrap items-center gap-2">
+            Close incident
+            <Badge variant="outline" className={STATUS_CLASS[incident.status]}>
+              {incident.status}
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            RESOLVED only from VERIFYING with a verified recovery; otherwise 409 VERIFICATION_REQUIRED.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            Recovery summary
+            <Input value={recovery} onChange={(e) => setRecovery(e.target.value)} placeholder="what restored service" />
+          </label>
+          <div>
+            <Button
+              variant="secondary"
+              onClick={close}
+              disabled={busy !== null || !recovery.trim() || incident.status === "RESOLVED"}
+              title={incident.status !== "VERIFYING" ? "API will refuse unless VERIFYING with a verified recovery" : undefined}
+            >
+              <CheckCircle2 />
+              Close Incident
+            </Button>
+          </div>
+          {c ? (
+            <p className="text-xs text-muted-foreground">
+              Closed by <span className="font-mono text-foreground">{c.actor}</span> at {c.at_display}: {c.recovery} ·
+              budget consumed <span className="font-mono text-foreground">{pct(c.budget_consumed, 2)}</span>
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Error budget consumed so far{" "}
+              <span className="font-mono text-foreground">{pct(incident.error_budget_consumed, 2)}</span>
+              {incident.indicator && <> · burn {burn(incident.indicator.primary.burn_rate)}</>}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

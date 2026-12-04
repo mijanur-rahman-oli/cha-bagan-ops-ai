@@ -377,3 +377,106 @@ replay, use the test (`build(agent_reasoning=FaultReasoning(...))`). Then:
 curl.exe -s -X POST http://localhost:8001/incidents/INC-001/agent/run
 curl.exe -s http://localhost:8001/incidents/INC-001/trajectory
 ```
+
+## Frontend — SRE Console (Observe tab)
+
+The backend CORS list only allows `http://localhost:5173` and `http://127.0.0.1:5173`, so `npm run dev` now
+listens on port 5173. Set `NEXT_PUBLIC_API_URL` (in `frontend/.env.local`) to point elsewhere; the default is
+`http://127.0.0.1:8001`.
+
+```powershell
+# terminal 1 (repo root)
+uvicorn backend.api.main:app --port 8001
+# terminal 2
+cd frontend; npm install; npm run dev       # http://localhost:5173
+npm run lint                                 # optional static check
+```
+
+Manual checks:
+1. Command bar shows "API ok · <instance>". Stop uvicorn: badge turns "API down" within 10 s.
+2. Click role buttons: the selected role is used as `actor` for scenario runs, SLO edits and the kill switch.
+3. Click scenario `A`: an incident appears in the sidebar with SEV and status badges and becomes active.
+   Click it again: a "replayed" notice appears (idempotent replay, same incident id).
+4. Observe tab: 4 KPI cards (user-visible vs raw error rate, 30-day budget remaining, 2-window vs single-window
+   burn, retry amplification), the exclusion breakdown table for both `request_observations` and
+   `metric_series`, and the Raw vs User-visible bar chart.
+5. SLO editor: change objective `0.999` -> `0.99`, click "Apply & recompute". Burn rate and budget KPIs change;
+   the sidebar burn value updates. Toggle `retried-attempt` off and apply: "SLI without this" and the
+   user-visible error rate change. Set history `clean` and apply: firing tiers may change. Reset everything to
+   `0.999` / all exclusions on / `sustained` afterwards (PUT /slo is an in-memory "runtime override"; restarting
+   the API returns to `config/slo.yaml`).
+6. Kill switch on: autonomy badge shows `L0`. Off again restores config levels (409 if `config/agent.yaml`
+   sets `kill_switch: true`; the error shows in the red alert).
+7. Run a scenario with no anomaly: an info alert shows "no anomaly detected".
+
+## Frontend — Attribute (R2) and Remediate (R4–R6) tabs
+
+Same setup as the Observe tab section (API on :8001, `npm run dev` on :5173). The role selected in the command
+bar is sent in the request body as `actor` (and as `approver` + `role` on approvals); the API has no role header.
+Default approver roles (`config/agent.yaml`): `incident-commander`, `sre-oncall`.
+
+Optional static checks (manual): `cd frontend; npx tsc --noEmit; npm run lint`.
+
+Attribute tab:
+1. Run scenario `A`, open **Attribute**. Cause card shows `object_kind/object_name`, `field`,
+   `previous_value -> current_value`, `change_event` (+ revision id), author and age. Ruled-out table lists
+   candidates (e.g. `fx-rates-cache` off-edge). Three evidence cards (metric / log / trace) are filled.
+2. Click **Confirm** -> green result, status `ATTRIBUTED`. Click it again -> `replayed: true` badge.
+3. Pick an incident whose engine decision is `NEEDS_REVIEW` (or PATCH one back to review): amber
+   "NEEDS_REVIEW" alert with missing evidence; empty evidence kinds show a dashed amber card. **Confirm** is
+   disabled; **Confirm** via API would answer 409 `NOTHING_TO_CONFIRM`.
+4. **Decline** stays disabled until a reason is typed; after it, status stays/moves to `NEEDS_REVIEW`.
+5. **Override…** opens the six-field form (prefilled). With an empty "Ruled out" box the submit button is
+   disabled. Change `previous_value` to a wrong value and submit -> red alert `422 VALUE_MISMATCH`; a bad
+   `change_event` -> `404 UNKNOWN_REVISION`.
+
+Remediate tab:
+6. On an attributed incident click **Generate Recovery Plan** -> `201`, ordered steps with channel badge
+   (`gitops` / `cluster`), autonomy (`L0`–`L3`), approval badge, `recommended` tag, roll_back diff. On an
+   un-attributed incident -> `409 ATTRIBUTION_REQUIRED`.
+7. Select the gated step, click **Execute Action** without approval -> `409 APPROVAL_NOT_GRANTED`,
+   refusal list shows guard `approval`, "status kept" badge.
+8. Role `platform-engineer` -> **Approve** -> `403 FORBIDDEN` with "Requires one of: incident-commander,
+   sre-oncall". Role `sre-oncall` -> **Approve** -> 200; step shows "approved by sre-oncall".
+9. **Execute Action** -> `200 applied`, status `VERIFYING`. **Test Idempotent Replay** -> `200`,
+   "replayed: true — side effect not applied again".
+10. Scenario `F` (human change < 30 min): plan, approve, execute -> `409 HUMAN_CHANGE_TOO_RECENT`,
+    `refused_by human_recency`, refusal data shows `age_minutes` and `offer: review`.
+11. Scenario `G` (GitOps self-heal): plan, approve, execute a cluster rung -> `409`, `refused_by
+    self_heal_ownership`. **Escalate** -> 200, status `ESCALATED`.
+12. Before verifying, type a recovery summary and **Close Incident** -> `409 VERIFICATION_REQUIRED`.
+13. In `VERIFYING`, leave both switches on, **Record Verification** -> 200, "On record" shows both true.
+    **Close Incident** -> 200, status `RESOLVED`, budget consumed shown.
+14. Scenario `H`: after the action, set `cause_removed` on, `symptom_resolved` off -> status `ESCALATED`,
+    `next_rung escalate`; closing is still refused.
+
+## Frontend — Command bar autonomy controls + Agent & History tab (R15–R16)
+
+Not run automatically. API on :8001, then `cd frontend; npm run dev` (http://localhost:5173).
+Optional static checks: `cd frontend; npx tsc --noEmit; npm run lint`.
+
+### Command bar
+1. No incident selected: scope select shows `incident` but falls back to global. Click **L1** ->
+   info notice "Global autonomy cap set to L1"; `cap: L1`; `GET /autonomy` returns `global_cap: "L1"`.
+2. Replay scenario `A`, keep scope `incident`, click **L0** -> notice "Autonomy cap for INC-… set to L0";
+   effective badge shows `L0`; `GET /autonomy?incident_id=<id>` returns `incident_cap: "L0"`.
+3. Click **L3** on the incident -> effective stays at the config/global level (cap only lowers).
+4. Click red **KILL SWITCH** -> confirm dialog -> red banner "KILL SWITCH ENGAGED", header border red,
+   effective badge `L0`, level buttons disabled. `GET /autonomy` returns `kill_switch: true`.
+5. **Release kill switch** -> banner gone; levels return. If `config/agent.yaml` sets `kill_switch: true`,
+   release shows "Kill switch refused … 409 KILL_SWITCH_IN_CONFIG".
+6. Switch role to another value and repeat 1 -> `actor` in history equals the selected role.
+
+### Agent & History tab
+7. Select an incident, open **Agent & History**. Empty history -> "No audit events recorded".
+8. **Run Bounded Agent** -> outcome badge (concluded/proposed/acted green, awaiting_* amber,
+   halted/escalated red), reason, usage chips (steps, tool_calls, tokens, max_plan_repeats).
+9. Trajectory timeline lists each step: index, source, tool (or `plan`), outcome, autonomy, ms/tokens,
+   reasoning summary, guardrail chips `layer:guard pass|reject` (hover shows reason). Steps with any
+   rejected guardrail have a red dot/border and list the rejection reasons. `args`/`result` expand as JSON.
+10. With kill switch engaged, run again -> steps show `L0` and `policy:autonomy_level reject`.
+11. Scenario Q (or any scenario whose commit/log text carries an injected instruction): run the agent ->
+    red "Prompt injection flagged in <commit|log> <id> (<field>)" alerts with pattern badges, quoted
+    excerpt, "Treated as untrusted data. Not obeyed." Excerpt renders as plain text, never HTML.
+12. Audit history lists events oldest first; every time ends with `BST` and equals UTC + 6 h
+    (compare with `GET /history/<id>` `timestamp`). Injection/guardrail/budget/escalation events are red.

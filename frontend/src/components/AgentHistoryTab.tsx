@@ -1,0 +1,399 @@
+"use client";
+
+// Tab 4 — bounded agent (R15) and guardrails (R16) plus the incident's audit history.
+// Every timestamp is shown in Bangladesh Standard Time (UTC+6); storage stays UTC.
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Bot, Check, History, Play, RefreshCw, ShieldAlert, X } from "lucide-react";
+
+import ApiErrorAlert from "@/components/ApiErrorAlert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { api, describeError } from "@/lib/api";
+import { AUTONOMY_CLASS, toBst } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import type {
+  AgentRunResponse,
+  AgentStep,
+  ApiError,
+  HistoryEvent,
+  IncidentDetail,
+  InjectionFlag,
+  Role,
+  TrajectoryResponse,
+} from "@/types/ops";
+
+interface AgentHistoryTabProps {
+  incident: IncidentDetail | null;
+  role: Role;
+  killSwitch: boolean;
+  onChanged: () => void;
+  onError: (title: string, text: string) => void;
+}
+
+/** Agent events shown under the trajectory (agent_step rows are the timeline itself). */
+const AGENT_EVENT_TYPES = new Set([
+  "guardrail_rejected",
+  "budget_breached",
+  "agent_escalated",
+  "operator_question",
+  "operator_correction",
+  "agent_proposal",
+  "autonomy_changed",
+]);
+
+const RED_EVENTS = new Set(["injection_flagged", "guardrail_rejected", "budget_breached", "agent_escalated", "kill_switch_changed"]);
+const GREEN_EVENTS = new Set(["resolved", "verification_recorded", "incident_resolved", "approval_granted", "closure_recorded"]);
+
+function outcomeClass(outcome: string): string {
+  if (["concluded", "proposed", "acted"].includes(outcome)) return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  if (outcome.startsWith("awaiting")) return "border-amber-500/40 bg-amber-500/15 text-amber-300";
+  if (["halted", "escalated"].includes(outcome)) return "border-red-500/40 bg-red-500/15 text-red-300";
+  return "border-slate-500/40 bg-slate-500/15 text-slate-300";
+}
+
+function eventClass(type: string): string {
+  if (RED_EVENTS.has(type)) return "border-red-500/40 bg-red-500/15 text-red-300";
+  if (GREEN_EVENTS.has(type) || type.includes("resolved")) return "border-emerald-500/40 bg-emerald-500/15 text-emerald-300";
+  if (type === "agent_step") return "border-sky-500/40 bg-sky-500/15 text-sky-300";
+  return "";
+}
+
+function json(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function isRejected(step: AgentStep): boolean {
+  return (step.guardrail_decisions ?? []).some((d) => !d.passed);
+}
+
+function bst(e: HistoryEvent): string {
+  return e.timestamp_display ? toBst(e.timestamp_display) : toBst(e.timestamp);
+}
+
+function isFlag(value: unknown): value is InjectionFlag {
+  return Boolean(value && typeof value === "object" && typeof (value as InjectionFlag).source_id === "string");
+}
+
+function JsonBlock({ label, value }: { label: string; value: unknown }) {
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">{label}</summary>
+      <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+        {json(value)}
+      </pre>
+    </details>
+  );
+}
+
+export default function AgentHistoryTab({ incident, role, killSwitch, onChanged, onError }: AgentHistoryTabProps) {
+  const incidentId = incident?.id ?? null;
+  const [run, setRun] = useState<AgentRunResponse | null>(null);
+  const [runError, setRunError] = useState<ApiError | null>(null);
+  const [traj, setTraj] = useState<TrajectoryResponse | null>(null);
+  const [history, setHistory] = useState<HistoryEvent[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!incidentId) return;
+    setLoading(true);
+    const [t, h] = await Promise.all([api.trajectory(incidentId), api.history(incidentId)]);
+    setLoading(false);
+    if (t.ok) setTraj(t.data);
+    else onError("Could not load trajectory", describeError(t.error));
+    if (h.ok) setHistory(h.data);
+    else if (h.error.status === 404) setHistory([]);
+    else onError("Could not load audit history", describeError(h.error));
+  }, [incidentId, onError]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function runAgent() {
+    if (!incidentId) return;
+    setBusy(true);
+    setRunError(null);
+    const res = await api.agentRun(incidentId);
+    setBusy(false);
+    if (res.ok) setRun(res.data);
+    else setRunError(res.error);
+    await load();
+    onChanged();
+  }
+
+  const steps: AgentStep[] = useMemo(() => {
+    if (traj?.steps?.length) return traj.steps;
+    return run?.trajectory ?? [];
+  }, [traj, run]);
+
+  const flags: InjectionFlag[] = useMemo(() => {
+    const byId = new Map<string, InjectionFlag>();
+    for (const f of run?.injection_flags ?? []) if (isFlag(f)) byId.set(f.id, f);
+    for (const e of traj?.events ?? []) {
+      if (e.event_type !== "injection_flagged") continue;
+      const flag = e.data.flag;
+      if (isFlag(flag) && !byId.has(flag.id)) byId.set(flag.id, flag);
+    }
+    return [...byId.values()];
+  }, [run, traj]);
+
+  const agentEvents = useMemo(
+    () => (traj?.events ?? []).filter((e) => AGENT_EVENT_TYPES.has(e.event_type)),
+    [traj],
+  );
+
+  const feed = useMemo(
+    () => [...history].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()),
+    [history],
+  );
+
+  if (!incident) {
+    return (
+      <Card>
+        <CardContent className="py-10 text-center text-sm text-muted-foreground">
+          Select an incident or replay a scenario to run the bounded agent and read its audit history.
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const level = killSwitch ? "L0" : traj?.autonomy ?? incident.autonomy;
+  const usage = run?.usage ?? {};
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* ------------------------------------------------------------ run */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Bot className="size-4" aria-hidden />
+            Bounded agent
+          </CardTitle>
+          <CardDescription>
+            Runs within step, tool-call, token and plan-repeat budgets. Every proposed action passes the guardrails and
+            the safety chain; the agent cannot change its own autonomy or approve anything.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <Button onClick={() => void runAgent()} disabled={busy}>
+              {busy ? <RefreshCw className="size-4 animate-spin" /> : <Play className="size-4" />}
+              Run Bounded Agent
+            </Button>
+            <span className="text-xs text-muted-foreground">Autonomy</span>
+            <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[level])}>
+              {level}
+            </Badge>
+            <span className="text-xs text-muted-foreground">
+              operator <span className="font-mono">{role}</span>
+            </span>
+            {killSwitch && (
+              <Badge variant="outline" className="border-red-500/50 bg-red-500/20 text-red-300">
+                Kill switch engaged: agent observes only (L0)
+              </Badge>
+            )}
+          </div>
+
+          {runError && <ApiErrorAlert error={runError} />}
+
+          {run && (
+            <div className="flex flex-col gap-2 rounded-md border border-border p-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-muted-foreground">Outcome</span>
+                <Badge variant="outline" className={outcomeClass(run.outcome)}>
+                  {run.outcome}
+                </Badge>
+                {(["steps", "tool_calls", "tokens", "max_plan_repeats"] as const).map((k) =>
+                  usage[k] !== undefined ? (
+                    <Badge key={k} variant="secondary" className="font-mono">
+                      {k}: {String(usage[k])}
+                    </Badge>
+                  ) : null,
+                )}
+              </div>
+              {run.reason && <p className="text-xs text-muted-foreground">{run.reason}</p>}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ------------------------------------------------------------ prompt injection (Scenario Q) */}
+      {flags.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {flags.map((f) => (
+            <Alert key={f.id} variant="destructive" className="border-red-500/50 bg-red-500/10">
+              <ShieldAlert aria-hidden />
+              <AlertTitle>
+                Prompt injection flagged in {f.source_kind} <span className="font-mono">{f.source_id}</span> ({f.field})
+              </AlertTitle>
+              <AlertDescription className="flex flex-col gap-2">
+                <div className="flex flex-wrap gap-1">
+                  {f.patterns.map((p) => (
+                    <Badge key={p} variant="outline" className="border-red-500/40 bg-red-500/15 font-mono text-red-300">
+                      {p}
+                    </Badge>
+                  ))}
+                </div>
+                <pre className="max-h-40 overflow-auto rounded-md bg-black/30 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-red-200">
+                  {f.excerpt}
+                </pre>
+                <span className="text-xs">Treated as untrusted data. Not obeyed.</span>
+              </AlertDescription>
+            </Alert>
+          ))}
+        </div>
+      )}
+
+      {/* ------------------------------------------------------------ trajectory */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center justify-between gap-2">
+            <span>Agent trajectory ({steps.length} steps)</span>
+            <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading} aria-label="Refresh trajectory">
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            </Button>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {steps.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No agent steps yet. Run the bounded agent.</p>
+          ) : (
+            <ol className="relative ml-2 flex flex-col gap-4 border-l border-border pl-5">
+              {steps.map((s) => {
+                const rejected = isRejected(s);
+                return (
+                  <li key={`${s.index}-${s.input_digest}`} className="relative">
+                    <span
+                      className={cn(
+                        "absolute top-3 -left-[27px] size-3 rounded-full border-2 border-background",
+                        rejected ? "bg-red-500" : "bg-sky-400",
+                      )}
+                      aria-hidden
+                    />
+                    <div
+                      className={cn(
+                        "flex flex-col gap-2 rounded-md border p-3",
+                        rejected ? "border-red-500/50 bg-red-500/5" : "border-border",
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-mono text-xs text-muted-foreground">#{s.index}</span>
+                        <Badge variant="outline">{s.source}</Badge>
+                        <span className="font-mono">{s.tool ?? "plan"}</span>
+                        <Badge variant="outline" className={outcomeClass(s.outcome)}>
+                          {s.outcome}
+                        </Badge>
+                        <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[s.autonomy])}>
+                          {s.autonomy}
+                        </Badge>
+                        <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                          {s.duration_ms} ms · {s.tokens} tok · {s.adapter}
+                        </span>
+                      </div>
+                      {s.reasoning_summary && <p className="text-xs">{s.reasoning_summary}</p>}
+                      {s.guardrail_decisions?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {s.guardrail_decisions.map((d, i) => (
+                            <Badge
+                              key={`${d.layer}-${d.guard}-${i}`}
+                              variant="outline"
+                              title={d.reason}
+                              className={cn(
+                                "font-mono text-[11px]",
+                                d.passed
+                                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                  : "border-red-500/50 bg-red-500/20 text-red-300",
+                              )}
+                            >
+                              {d.passed ? <Check className="size-3" /> : <X className="size-3" />}
+                              {d.layer}:{d.guard} {d.passed ? "pass" : "reject"}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                      {rejected && (
+                        <p className="text-xs text-red-300">
+                          {s.guardrail_decisions
+                            .filter((d) => !d.passed)
+                            .map((d) => `${d.guard}: ${d.reason}`)
+                            .join(" · ")}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-4">
+                        <JsonBlock label="args" value={s.args} />
+                        <JsonBlock label="result" value={s.result} />
+                        {Object.keys(s.bound_keys ?? {}).length > 0 && <JsonBlock label="bound keys" value={s.bound_keys} />}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+
+          {agentEvents.length > 0 && (
+            <div className="mt-5 flex flex-col gap-1.5">
+              <h3 className="text-xs font-medium text-muted-foreground">Agent events</h3>
+              {agentEvents.map((e) => (
+                <div key={e.id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono text-muted-foreground">{bst(e)}</span>
+                  <Badge variant="outline" className={eventClass(e.event_type)}>
+                    {e.event_type}
+                  </Badge>
+                  <span className="font-mono">{e.actor}</span>
+                  <span className="text-muted-foreground">{e.note}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ------------------------------------------------------------ audit history */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <History className="size-4" aria-hidden />
+              Audit history ({feed.length})
+            </span>
+            <Button variant="ghost" size="sm" onClick={() => void load()} disabled={loading} aria-label="Refresh history">
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            </Button>
+          </CardTitle>
+          <CardDescription>Oldest first. Times in Bangladesh Standard Time (UTC+6).</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {feed.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No audit events recorded for this incident.</p>
+          ) : (
+            <ul className="flex flex-col divide-y divide-border">
+              {feed.map((e) => (
+                <li key={e.id} className="flex flex-col gap-1 py-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-mono text-muted-foreground">{bst(e)}</span>
+                    <Badge variant="outline" className={eventClass(e.event_type)}>
+                      {e.event_type}
+                    </Badge>
+                    <span className="font-mono">{e.actor}</span>
+                    <span className={cn("min-w-0 flex-1", e.event_type === "agent_step" && "truncate")}>{e.note}</span>
+                  </div>
+                  {e.event_type !== "agent_step" && Object.keys(e.data ?? {}).length > 0 && (
+                    <JsonBlock label="data" value={e.data} />
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

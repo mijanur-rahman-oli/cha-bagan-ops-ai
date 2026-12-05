@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime
 from typing import Any, Literal
 
@@ -28,10 +29,12 @@ from backend.core.services.incident_service import UnknownRecord
 
 log = logging.getLogger("ops.api")
 app = FastAPI(title="CHA-BAGAN OPS AI", version="0.3.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-                   allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Instance-Id"])
-c = build()
+c = build()   # loads .env, so it must run before CORS_ORIGINS is read
 c.meta.start_heartbeat(float((c.platform_raw() or {}).get("meta_heartbeat_seconds") or 10))   # R13 dead-man's switch
+cors_origins = [o for o in (part.strip().rstrip("/") for part in os.environ.get(
+    "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")) if o]
+app.add_middleware(CORSMiddleware, allow_origins=cors_origins,
+                   allow_methods=["*"], allow_headers=["*"], expose_headers=["X-Instance-Id"])
 
 
 @app.middleware("http")

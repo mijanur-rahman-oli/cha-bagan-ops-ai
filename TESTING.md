@@ -897,3 +897,12 @@ Do not run this automatically; check by hand at `http://localhost:3000/`.
 Do not run this automatically; check by hand at `http://localhost:3000/console` with the API running.
 
 1. **Sidebar, both themes, window about 800 px high.** After several runs, at least 3-4 incident cards are fully visible with a severity bar on the left (also on the selected card), and only the list scrolls. The `Part I (A–H)` / `Part II (I–Q)` toggle swaps the dropdown, and `Run` works for A and I. `Reset demo` sits in the Incidents header. Role and `L0`-`L3` behave as before. The collapsed and mobile sheet sidebar show no overlap.
+
+## Configurable CORS origins (manual check)
+
+Do not run this automatically; check by hand.
+
+1. **Default.** With `CORS_ORIGINS` unset, start the API on :8001, then run in PowerShell:
+   `curl.exe -i -X OPTIONS http://localhost:8001/ -H "Origin: http://localhost:5173" -H "Access-Control-Request-Method: GET"`.
+   The response has `access-control-allow-origin: http://localhost:5173`.
+2. **Override from `.env`.** Set `CORS_ORIGINS= https://example.test/ ,` in `.env` and restart the API. The same request with `Origin: https://example.test` is allowed. With `Origin: http://localhost:5173` it returns `400 Disallowed CORS origin`.

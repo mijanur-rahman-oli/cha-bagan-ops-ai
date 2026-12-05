@@ -1,5 +1,12 @@
 # CHA-BAGAN OPS AI: Team IdeaX
 
+[![Live Console](https://img.shields.io/badge/Live_Console-Vercel-000000?logo=vercel)](https://chabagan-ops.vercel.app/)
+[![Live API](https://img.shields.io/badge/Live_API-Render-46E3B7?logo=render&logoColor=black)](https://cha-bagan-ops-ai.onrender.com/health)
+![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+
 **A bounded AI incident commander for a service mesh.** It decides whether an SLO is really burning, attributes the burn to one configuration change, proposes a safe recovery, and refuses to act when a human or another controller already owns the outcome. Humans stay in control, and the guardrails are enforced in code.
 
 ```
@@ -18,19 +25,51 @@ Collect -> Observe -> Correlate -> Attribute -> Decide -> Remediate -> Verify ->
 
 **Architecture docs:** [C4 diagrams](docs/C4_ARCHITECTURE.md) · [ADR-001 Hexagonal core](docs/adr/ADR-001-hexagonal-ports-and-adapters.md) · [ADR-002 GitOps saga](docs/adr/ADR-002-gitops-native-remediation-saga.md) · [ADR-003 Code-enforced guardrails](docs/adr/ADR-003-code-enforced-guardrails-outside-llm.md) · [ADR-004 Outbox + R17](docs/adr/ADR-004-shared-postgres-outbox-and-r17-load-balancing.md) · [ADR-005 Dual-path SLO](docs/adr/ADR-005-dual-path-slo-and-errata-handling.md)
 
+## Live demo
+
+| Service | URL |
+|---|---|
+| **Frontend** (SRE Console, Vercel) | https://chabagan-ops.vercel.app/ |
+| **Backend API** (FastAPI, Render) | https://cha-bagan-ops-ai.onrender.com/ |
+| Interactive API docs (Swagger UI) | https://cha-bagan-ops-ai.onrender.com/docs |
+| Health check | https://cha-bagan-ops-ai.onrender.com/health |
+
+The API root (`/`) has no route of its own; use `/docs` or `/health`. If the hosting instance has been idle, the first request can take longer while it wakes up. The two-instance R17 setup (nginx + worker) is run locally, see [Startup](#3-startup).
+
+## Contents
+
+1. [Architecture](#1-architecture-at-a-glance)
+2. [Setup](#2-setup)
+3. [Startup](#3-startup)
+4. [Demo guide](#4-demo-guide)
+5. [AI approach](#5-ai-approach)
+6. [R1–R17 coverage](#6-r1r17-coverage-matrix)
+7. [Rules of evidence](#7-section-14d-rules-of-evidence)
+8. [Repository layout](#8-repository-layout)
+9. [Testing](#9-testing)
+10. [API reference](#10-api-reference)
+11. [Deployment](#11-deployment)
+12. [Credits](#12-credits)
+
 ---
 
 ## 1. Architecture at a glance
 
+```mermaid
+flowchart LR
+    U[Operators] --> F["Next.js SRE Console :5173"]
+    F --> LB["nginx :8080"]
+    LB --> A1["api-1 :8001"]
+    LB --> A2["api-2 :8002"]
+    A1 --> DB[("PostgreSQL: AuditStore + outbox")]
+    A2 --> DB
+    W["backend/worker"] --> DB
+    A1 --> C["Core: domain, engines, ports (stdlib only)"]
+    A2 --> C
+    C --> P["Adapters: telemetry, reasoning, remediation, storage"]
 ```
-Operators -> Next.js SRE Console (:5173) -> nginx (:8080) -> api-1 (:8001) | api-2 (:8002)
-                                                                 |                  |
-                       backend/worker (outbox) ------------------+--- Neon PostgreSQL (AuditStore + outbox)
-                                                                 |
-             Ports: MetricsQuery · LogQuery · TraceQuery · ChangeEvent · Remediation · Reasoning
-                    Notification · AuditStore · Clock
-             Adapters: fixture|live telemetry · rules|llm|fault reasoning · gitops saga|cluster · memory|postgres
-```
+
+**Driven ports:** `MetricsQuery` · `LogQuery` · `TraceQuery` · `ChangeEvent` · `Remediation` · `Reasoning` · `Notification` · `AuditStore` · `Clock`
 
 - `backend/core/`: domain, engines and ports. **Python stdlib only.** `backend/tests/test_architecture.py` proves this with an AST check.
 - `backend/adapters/`: all I/O. Adapters are chosen in `backend/api/wiring.py` from `.env` and `config/agent.yaml` only.
@@ -50,7 +89,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1            # bash: source .venv/bin/activate
 pip install -r backend/requirements.txt
 Copy-Item .env.example .env             # bash: cp .env.example .env
-cd frontend; npm install; cd ..
+cd frontend; npm install; Copy-Item .env.example .env.local; cd ..
 ```
 
 ### `.env` guide (placeholders only)
@@ -72,9 +111,10 @@ cd frontend; npm install; cd ..
 | `TELEMETRY_FALLBACK` | `fixture` \| `empty` | What an unreachable backend serves (labelled `DEGRADED`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | R13 self-telemetry; a no-op when the Collector is offline |
 | `SAFETY_REFERENCE_TIME` | `decision_time` \| `wall` | Clock for the 30-minute human-change hold |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated browser origins the API allows. Default: localhost and 127.0.0.1 on 5173 |
 | `SIMULATED_SELF_HEAL` | `Deployment/ledger-service=argocd` | Rehearse 14B alert (c); unset normally |
 
-The frontend reads `NEXT_PUBLIC_API_URL` from `frontend/.env.local`. The default is `http://127.0.0.1:8001`; use `http://127.0.0.1:8080` to go through the load balancer.
+The frontend reads `frontend/.env.local`. `PORT` is required for `npm run dev` and `npm start`. `NEXT_PUBLIC_API_URL` defaults to `http://127.0.0.1:8001`; use `http://127.0.0.1:8080` to go through the load balancer.
 
 ## 3. Startup
 
@@ -257,6 +297,33 @@ python tools/check_fixtures.py; python tests/check_cases.py         # fixture in
 
 See [`TESTING.md`](TESTING.md) for the endpoint walkthroughs, the failover drill, worker stop and resume, and the live-stack checks.
 
-## 10. Credits
+## 10. API reference
+
+Full schemas are in [Swagger UI](https://cha-bagan-ops-ai.onrender.com/docs); notes are in [docs/API.md](docs/API.md) and sample bodies in [examples/api/](examples/api/).
+
+| Area | Endpoints |
+|---|---|
+| Health | `GET /health`, `GET /ready` |
+| Catalogue and SLO | `GET /services`, `GET /slo`, `PUT /slo`, `GET /slo/export` |
+| Telemetry | `GET /observations`, `GET /revisions` |
+| Incidents | `POST /scenarios/{id}/run`, `GET /incidents`, `GET /incidents/{id}`, `PATCH /incidents/{id}` |
+| Recovery | `POST /incidents/{id}/attribution`, `/plans`, `/approvals`, `/actions`, `/verification`, `/closure` |
+| Agent and autonomy | `POST /incidents/{id}/agent/run`, `GET /incidents/{id}/trajectory`, `GET /autonomy`, `PUT /autonomy/level`, `POST /autonomy/kill-switch` |
+| Learning and audit | `POST /incidents/{id}/corrections`, `GET /incidents/{id}/pir`, `GET /calibration`, `GET /history/{entity_id}` |
+| Platform | `GET /platform/observability`, `GET /platform/telemetry/quality`, `GET /platform/jobs/{job_id}` |
+| Demo | `POST /admin/reset` |
+
+Errors share one shape: `{"error", "message", "detail"}`.
+
+## 11. Deployment
+
+| Component | Host | Settings |
+|---|---|---|
+| Frontend (`frontend/`) | Vercel | `NEXT_PUBLIC_API_URL=https://cha-bagan-ops-ai.onrender.com` (inlined at build time) |
+| Backend (repository root) | Render | Build: `pip install -r backend/requirements.txt`. Start: `uvicorn backend.api.main:app --host 0.0.0.0 --port $PORT`. Set `CORS_ORIGINS=https://chabagan-ops.vercel.app`, plus the variables from the [`.env` guide](#env-guide-placeholders-only) |
+
+Keep `DATABASE_URL` and API keys in the host's environment settings, never in the repository. `POST /admin/reset` is guarded only by a confirmation string and the API has no authentication layer, so treat the public deployment as a demo and store no real data in it.
+
+## 12. Credits
 
 The problem statement, fixtures, fixture tools, starter kit and telemetry stack template come from the hackathon organisers. All platform code in `backend/`, `frontend/`, `config/` and `docs/adr/` was written by Team IdeaX during the event.

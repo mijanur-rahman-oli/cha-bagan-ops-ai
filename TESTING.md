@@ -906,3 +906,10 @@ Do not run this automatically; check by hand.
    `curl.exe -i -X OPTIONS http://localhost:8001/ -H "Origin: http://localhost:5173" -H "Access-Control-Request-Method: GET"`.
    The response has `access-control-allow-origin: http://localhost:5173`.
 2. **Override from `.env`.** Set `CORS_ORIGINS= https://example.test/ ,` in `.env` and restart the API. The same request with `Origin: https://example.test` is allowed. With `Origin: http://localhost:5173` it returns `400 Disallowed CORS origin`.
+
+## README and live deployment links
+
+1. Preview `README.md` on GitHub: the badges, Mermaid diagram and table-of-contents links render and resolve.
+2. Open https://chabagan-ops.vercel.app/ and run a scenario from the console. The browser network tab shows calls to the Render API with no CORS error.
+3. Open https://cha-bagan-ops-ai.onrender.com/health and https://cha-bagan-ops-ai.onrender.com/docs. Both return 200.
+4. Compare the "Deployment" section of `README.md` with the Vercel and Render dashboard settings.

@@ -84,3 +84,8 @@ export const STATUS_CLASS: Record<Status, string> = {
   RESOLVED: TONE.leaf,
   ESCALATED: TONE.bad,
 };
+
+/** Display-only: drop the backend's <untrusted-data> fence (guardrails.py quote_untrusted). React keeps the text inert. */
+export function cleanText(text: string): string {
+  return text.replace(/<\/?untrusted-data>/g, "").replace(/&lt;/g, "<");
+}

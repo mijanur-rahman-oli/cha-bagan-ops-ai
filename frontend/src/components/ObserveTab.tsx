@@ -25,6 +25,7 @@ import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, describeError } from "@/lib/api";
+import { toast } from "@/lib/toast";
 import { TONE, burn, num, pct, scenarioLetter, scenarioReading } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
@@ -58,11 +59,11 @@ export default function ObserveTab({ incident, role, onRecomputed, onError }: Ob
   if (!incident) return null;
   const indicator = incident.indicator;
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       {indicator ? (
         <>
           <StatStrip incident={incident} indicator={indicator} />
-          <div className="grid gap-6 xl:grid-cols-3">
+          <div className="grid gap-4 xl:grid-cols-3">
             <BurnLadder indicator={indicator} className="xl:col-span-2" />
             <ErrorRateChart indicator={indicator} />
           </div>
@@ -459,6 +460,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
       if (cancelled) return;
       if (!res.ok) {
         setLoadError(describeError(res.error));
+        toast.error(res.error.message);
         return;
       }
       setLoadError(null);
@@ -501,7 +503,6 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
     const res = await api.putSlo(patch, scenario, reading);
     setSaving(false);
     if (!res.ok) {
-      onError("SLO update rejected", describeError(res.error));
       return;
     }
     setView(res.data);
@@ -535,7 +536,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
           if (!open) setExportFormat(null);
         }}
         title={exportFormat === "prometheus" ? "Prometheus rules" : "OpenSLO"}
-        description={`GET /slo/export?format=${exportFormat ?? "openslo"} · generated from the live config/slo.yaml`}
+        description="Generated from the live SLO config."
         text={exportText}
         copyLabel="Copy YAML"
       />
@@ -554,11 +555,11 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
         <CardDescription>
           {view ? (
             <>
-              Source <span className="font-mono">{view.source}</span> · service{" "}
-              <span className="font-mono">{service ?? "none configured"}</span> · changes recompute every incident without re-ingest.
+              <span className="font-mono">{service ?? "No service configured"}</span> · changes recompute every incident
+              instantly.
             </>
           ) : (
-            "Loading config/slo.yaml…"
+            "Loading SLO config…"
           )}
         </CardDescription>
       </CardHeader>
@@ -649,7 +650,7 @@ function SloEditor({ incident, role, onRecomputed, onError }: {
                 Reset
               </Button>
               {patch && (
-                <code className="truncate text-xs text-muted-foreground">PUT /slo {JSON.stringify(patch)}</code>
+                <span className="text-xs text-warn">Unapplied changes</span>
               )}
               {!patch && lastApplied && <span className="text-xs text-leaf">{lastApplied}</span>}
             </div>

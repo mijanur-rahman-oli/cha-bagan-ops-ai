@@ -4,7 +4,6 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, GitCommitHorizontal, Pencil, XCircle } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
-import ReasoningBadge from "@/components/ReasoningBadge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { STATUS_CLASS } from "@/lib/format";
+import { STATUS_CLASS, cleanText } from "@/lib/format";
 import type {
   ApiError,
   Attribution,
@@ -32,7 +31,6 @@ interface AttributeTabProps {
   incident: IncidentDetail | null;
   role: Role;
   onChanged: () => void;
-  onError: (title: string, text: string) => void;
   onGoRemediate: () => void;
 }
 
@@ -56,7 +54,7 @@ function ids(text: string): string[] {
   return text.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 }
 
-export default function AttributeTab({ incident, role, onChanged, onError, onGoRemediate }: AttributeTabProps) {
+export default function AttributeTab({ incident, role, onChanged, onGoRemediate }: AttributeTabProps) {
   if (!incident) return null;
   const a = incident.attribution;
   if (!a) {
@@ -71,12 +69,6 @@ export default function AttributeTab({ incident, role, onChanged, onError, onGoR
 
   return (
     <div className="flex flex-col gap-4">
-      {incident.reasoning && (
-        <div className="flex min-w-0 items-center gap-2 text-xs">
-          <span className="shrink-0 text-faint">Reasoning</span>
-          <ReasoningBadge reasoning={incident.reasoning} showNote />
-        </div>
-      )}
       {declined && <NeedsReview attribution={a} status={incident.status} />}
       {!declined && a.object_kind && a.object_name && (
         <div className="flex flex-wrap items-center gap-3 rounded-lg border border-leaf/40 bg-leaf/10 px-3 py-2">
@@ -94,12 +86,13 @@ export default function AttributeTab({ incident, role, onChanged, onError, onGoR
           </Button>
         </div>
       )}
+      <BlastRadiusMap incident={incident} attribution={a} />
       <div className="grid gap-4 xl:grid-cols-5">
         <CauseCard attribution={a} className="xl:col-span-3" />
         <RuledOutCard attribution={a} className="xl:col-span-2" />
       </div>
       <EvidenceGrid evidence={a.evidence} records={incident.evidence_records} />
-      <DecisionCard incident={incident} attribution={a} role={role} onChanged={onChanged} onError={onError} />
+      <DecisionCard incident={incident} attribution={a} role={role} onChanged={onChanged} />
     </div>
   );
 }
@@ -123,9 +116,169 @@ function NeedsReview({ attribution: a, status }: { attribution: Attribution; sta
             Missing: <span className="font-mono">{a.missing_evidence.join(", ")}</span>
           </p>
         )}
-        {a.narrative && <p className="mt-1 text-xs">{a.narrative}</p>}
+        {a.narrative && <p className="mt-1 text-xs">{cleanText(a.narrative)}</p>}
       </AlertDescription>
     </Alert>
+  );
+}
+
+// ------------------------------------------------------------------------------------------- blast-radius map
+
+const NODE_W = 132;
+const NODE_H = 30;
+
+/** Kolapata Pay mesh; x/y are the top-left corner of each box in the SVG viewBox. */
+const MESH_NODES = [
+  { id: "gateway-edge", x: 8, y: 50, edge: true },
+  { id: "payments-api", x: 204, y: 50, edge: true },
+  { id: "ledger-service", x: 400, y: 6, edge: true },
+  { id: "kyc-service", x: 400, y: 50, edge: true },
+  { id: "fx-rates-service", x: 400, y: 94, edge: true },
+  { id: "fx-rates-cache", x: 596, y: 6, edge: false },
+  { id: "settlement-service", x: 596, y: 50, edge: false },
+  { id: "notification-service", x: 596, y: 94, edge: false },
+];
+
+const MESH_EDGES: [string, string][] = [
+  ["gateway-edge", "payments-api"],
+  ["payments-api", "ledger-service"],
+  ["payments-api", "kyc-service"],
+  ["payments-api", "fx-rates-service"],
+];
+
+/** Exact node ids only (never prefix matching), so fx-rates-service and fx-rates-cache cannot cross. */
+function meshNode(name: string): string | null {
+  const bare = (name.split("|").pop() ?? "").split(".")[0];
+  const candidates = [bare, `${bare}-service`];
+  return MESH_NODES.find((n) => candidates.includes(n.id))?.id ?? null;
+}
+
+/** The attributed upstream, else the service the changed object configures. Null when declined. */
+function culpritNode(a: Attribution, status: Status): string | null {
+  if (a.decision !== "ATTRIBUTED" || status === "NEEDS_REVIEW") return null;
+  const upstream = a.upstream ? meshNode(a.upstream) : null;
+  if (upstream) return upstream;
+  const name = a.object_name;
+  if (!name) return null;
+  const limited = name.match(/^(.+)-local-ratelimit$/)?.[1];
+  if (limited) return limited === "gateway" ? "gateway-edge" : meshNode(limited);
+  const route = name.match(/-to-(.+)$/)?.[1];
+  if (route) return meshNode(route);
+  return meshNode(name.replace(/-canary$/, ""));
+}
+
+/** Edge nodes between gateway-edge and the culprit, plus edge nodes the measured blast radius names. */
+function affectedNodes(culprit: string | null, services: string[]): Set<string> {
+  const out = new Set(services.map(meshNode).filter((id): id is string => id !== null));
+  let at = culprit;
+  while (at) {
+    at = MESH_EDGES.find(([, to]) => to === at)?.[0] ?? null;
+    if (at) out.add(at);
+  }
+  return out;
+}
+
+function BlastRadiusMap({ incident, attribution: a }: { incident: IncidentDetail; attribution: Attribution }) {
+  const culprit = culpritNode(a, incident.status);
+  const affected = affectedNodes(culprit, incident.blast_radius?.services ?? []);
+  const nodes = MESH_NODES.map((n) => {
+    const state = n.id === culprit ? "culprit" : n.edge && affected.has(n.id) ? "affected" : n.edge ? "unaffected" : "off-edge";
+    const color = state === "culprit" ? "var(--bad)" : state === "affected" ? "var(--warn)" : "var(--faint)";
+    return { ...n, state, color };
+  });
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Service mesh blast radius</CardTitle>
+        <CardDescription>
+          {culprit ? (
+            <>
+              Culprit <span className="font-mono text-bad">{culprit}</span>
+            </>
+          ) : (
+            "Culprit not named"
+          )}
+        </CardDescription>
+        <CardAction className="flex items-center gap-1.5 text-xs text-faint">
+          <span className="size-2 rounded-full bg-warn" aria-hidden />
+          Edge path ·
+          <span className="size-2 rounded-full bg-bad" aria-hidden />
+          Culprit ·
+          <span className="size-2 rounded-full border border-dashed border-faint" aria-hidden />
+          Off-edge excluded
+        </CardAction>
+      </CardHeader>
+      <CardContent className="overflow-x-auto">
+        <svg
+          viewBox="0 0 736 130"
+          className="mx-auto h-auto w-full max-w-3xl min-w-[36rem]"
+          role="img"
+          aria-label={`Service mesh topology, ${culprit ? `culprit ${culprit}` : "culprit not named"}`}
+        >
+          {MESH_EDGES.map(([from, to]) => {
+            const s = byId.get(from)!;
+            const t = byId.get(to)!;
+            const hot = affected.has(from) && (affected.has(to) || to === culprit);
+            return (
+              <line
+                key={to}
+                x1={s.x + NODE_W}
+                y1={s.y + NODE_H / 2}
+                x2={t.x}
+                y2={t.y + NODE_H / 2}
+                stroke={hot ? "var(--warn)" : "var(--faint)"}
+                strokeWidth={hot ? 2 : 1}
+              />
+            );
+          })}
+          <line x1={564} y1={0} x2={564} y2={130} stroke="var(--border)" strokeDasharray="2 4" />
+          {nodes.map((n) => {
+            const lit = n.state === "culprit" || n.state === "affected";
+            return (
+              <g key={n.id} opacity={n.state === "off-edge" ? 0.65 : 1}>
+                <title>{`${n.id}: ${n.state}`}</title>
+                <rect
+                  x={n.x}
+                  y={n.y}
+                  width={NODE_W}
+                  height={NODE_H}
+                  rx={6}
+                  fill={lit ? n.color : "transparent"}
+                  fillOpacity={0.12}
+                  stroke={n.color}
+                  strokeWidth={n.state === "culprit" ? 2 : 1}
+                  strokeDasharray={n.edge ? undefined : "4 3"}
+                />
+                <text
+                  x={n.x + NODE_W / 2}
+                  y={n.y + NODE_H / 2}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  className="font-mono"
+                  fontSize={11}
+                  fill={lit ? "var(--foreground)" : "var(--muted-foreground)"}
+                >
+                  {n.id}
+                </text>
+                {n.state === "culprit" && (
+                  <>
+                    <circle
+                      cx={n.x + NODE_W}
+                      cy={n.y}
+                      r={5}
+                      fill="var(--bad)"
+                      className="animate-ping [transform-box:fill-box] [transform-origin:center] motion-reduce:hidden"
+                    />
+                    <circle cx={n.x + NODE_W} cy={n.y} r={5} fill="var(--bad)" />
+                  </>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -238,7 +391,7 @@ function CauseCard({ attribution: a, className }: { attribution: Attribution; cl
             </Row>
           )}
         </dl>
-        {a.narrative && <p className="text-xs text-muted-foreground">{a.narrative}</p>}
+        {a.narrative && <p className="text-xs text-muted-foreground">{cleanText(a.narrative)}</p>}
       </CardContent>
     </Card>
   );
@@ -267,7 +420,7 @@ function RuledOutCard({ attribution: a, className }: { attribution: Attribution;
                 <TableRow key={r.candidate}>
                   <TableCell className="align-top font-mono text-xs">{r.candidate}</TableCell>
                   <TableCell className="whitespace-normal text-xs">
-                    {r.reason}
+                    {cleanText(r.reason)}
                     {r.evidence.length > 0 && (
                       <div className="mt-1 font-mono text-xs text-muted-foreground">{r.evidence.join(", ")}</div>
                     )}
@@ -322,7 +475,7 @@ function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records
                           <span className="truncate font-mono text-xs">{e.id}</span>
                           <Badge variant="outline" className="state">{e.role}</Badge>
                         </div>
-                        <p className="mt-1 text-xs">{e.summary}</p>
+                        <p className="mt-1 text-xs">{cleanText(e.summary)}</p>
                         {extra && <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{extra}</p>}
                       </li>
                     );
@@ -384,7 +537,7 @@ function rowLabel(row: JsonObject): string {
   const parts = RECORD_KEYS.filter((k) => row[k] !== undefined && row[k] !== null && row[k] !== "").map((k) =>
     String(row[k]),
   );
-  const text = parts.slice(0, 3).join(" · ");
+  const text = cleanText(parts.slice(0, 3).join(" · "));
   return text.length > 90 ? `${text.slice(0, 89)}…` : text;
 }
 
@@ -504,12 +657,11 @@ function RevisionPicker({ telemetry, onPick }: { telemetry: Telemetry; onPick: (
   );
 }
 
-function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
+function DecisionCard({ incident, attribution: a, role, onChanged }: {
   incident: IncidentDetail;
   attribution: Attribution;
   role: Role;
   onChanged: () => void;
-  onError: (title: string, text: string) => void;
 }) {
   const [reason, setReason] = useState("");
   const [ruledOut, setRuledOut] = useState("");
@@ -548,7 +700,6 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
       onChanged();
     } else {
       setOutcome({ ok: false, error: res.error });
-      if (res.error.status === 0) onError("Attribution request failed", res.error.message);
     }
   }
 
@@ -556,16 +707,12 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
     <Card>
       <CardHeader>
         <CardTitle>Operator decision</CardTitle>
-        <CardDescription>
-          POST /incidents/{incident.id}/attribution as <span className="font-mono">{role}</span>. Confirm needs metric,
-          log and trace evidence; decline needs a reason; override needs every field plus what was ruled out.
-        </CardDescription>
+        <CardDescription>Confirm, decline or override the AI diagnosis.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {!decidable && (
           <p className="text-xs text-muted-foreground">
-            Status is <span className="font-mono">{incident.status}</span>; decisions apply only in ATTRIBUTED or
-            NEEDS_REVIEW (the API will answer 409 otherwise, or 200 replayed for an identical decision).
+            Decisions are closed while the incident is <span className="font-mono">{incident.status}</span>.
           </p>
         )}
 
@@ -602,9 +749,7 @@ function DecisionCard({ incident, attribution: a, role, onChanged, onError }: {
 
         {overrideOpen && (
           <div className="flex flex-col gap-3 rounded-lg border border-border p-3">
-            <p className="text-xs text-muted-foreground">
-              Override cause — must match a revision from GET /revisions exactly (404/422 otherwise; nothing is substituted).
-            </p>
+            <p className="text-xs text-muted-foreground">Override must match a recorded change exactly.</p>
             <RevisionPicker
               telemetry={telemetry}
               onPick={(r) =>
@@ -687,7 +832,7 @@ function DecisionResult({ body }: { body: JsonObject }) {
         )}
         {replayed && (
           <Badge variant="outline" className="border-border text-muted-foreground">
-            replayed: true
+            replayed
           </Badge>
         )}
       </AlertTitle>

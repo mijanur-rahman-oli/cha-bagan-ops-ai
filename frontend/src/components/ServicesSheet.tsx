@@ -12,6 +12,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTr
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { toast } from "@/lib/toast";
 import { pct } from "@/lib/format";
 import type { ApiError, ServicesResponse } from "@/types/ops";
 
@@ -30,6 +31,7 @@ export default function ServicesSheet() {
       setError(null);
     } else {
       setError(res.error);
+      toast.error(res.error.message);
     }
   }
 
@@ -49,7 +51,7 @@ export default function ServicesSheet() {
         <SheetHeader>
           <SheetTitle>Services</SheetTitle>
           <SheetDescription>
-            GET /services. Only services on the edge path can change the user-visible SLI at gateway-edge.
+            Only edge-path services affect the user-visible SLI.
           </SheetDescription>
         </SheetHeader>
 

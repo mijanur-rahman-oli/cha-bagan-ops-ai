@@ -830,7 +830,7 @@ curl.exe -s -X POST http://localhost:8001/scenarios/A/run | python -c "import sy
 Open `http://localhost:3000/console` with the API running. Do not run build/test commands; check by hand.
 
 1. **Sidebar overflow and toggle.** Replay Part I scenarios A–H and Part II I–Q until the incident list overflows. Only the list scrolls. INC-003 and later rows never overlap the Replay (Part I / Part II) groups or the footer (role, autonomy, Reset demo). Collapse and expand the sidebar several times: the motion is near-instant, charts in Observe resize once at the end, and the DevTools Network tab shows no new requests per toggle.
-2. **Reasoning badge.** With `AI_PROVIDER` set and a valid key, open a new incident: the header and the Attribute tab show a green `AI · llm:<provider>` pill. With an invalid key, the pill is amber `Fallback · Rules`; hover shows the backend reason, and the Attribute tab also prints it on one line. With the rules adapter, the pill is slate `Rules`.
+2. **Reasoning badge.** With `AI_PROVIDER` set and a valid key, open a new incident: the incident header shows a green `AI · llm:<provider>` pill. With an invalid key, the pill is amber `Fallback · Rules`; hover shows the backend reason. With the rules adapter, the pill is slate `Rules`.
 3. **Record verdict.** On an ATTRIBUTED incident, open Learn & PIR and click `Confirm AI`: the button shows `Recording…`, then "Recorded correct", and the Attribution precision tile changes from "—" to a percentage without pressing Refresh. On a NEEDS_REVIEW incident, `Correct` is disabled and `Reject` records `abstain_wrong` (Correct abstention rate updates).
 4. **Remediate loading and errors.** Click `Approve` and `Execute Action`: each shows a spinner with `Approving…` / `Executing…` and all action buttons stay disabled until the response arrives. Execute a gated step without approval: a red dismissible banner shows the 409 reason; `×` closes it.
 5. **Role hint and sidebar actions.** Switch the "Acting as" role: the one-line hint under it changes (for example, SRE on-call: "Triage, approve and execute L1–L2 remediations."). Click `Run`: the button shows `Running…`. Click `Reset demo` and confirm: the button shows `Resetting…` until done.
@@ -860,3 +860,40 @@ API on :8001 and the frontend dev server running. Start with "Reset demo", then 
 2. **Read-only role.** Switch to "Engineering manager" on Remediate. The note appears, Reject and Escalate are disabled, and "Switch to SRE on-call" changes the sidebar role in one click.
 3. **Approve, execute, verify, close.** Generate a plan (status "Awaiting Approval"). "Run safety check (dry run)" colours the 8 guard pills. Click "Approve Rollback", then "Switch to Platform engineer" (two-person rule), then "Execute Rollback (GitOps PR)". The "Rollback & GitOps Saga Result" box shows PR, merge commit, saga steps and cluster change. Record verification (status "Verified"), then close (status "Closed"). If a guard refuses, expect a 409, red pills with reasons and no state change.
 4. **Agent actions.** Run a fresh scenario and open "Agent & history". The empty state shows "Run Bounded Agent". Click it: each step card shows the step number, action badge, ALLOWED or BLOCKED pill, output line and expandable raw JSON; the strip shows steps, tool calls and autonomy level.
+
+## Console polish pass 2 (manual visual checks)
+
+Do not run these automatically; check by hand at `http://localhost:3000/console` with the API running.
+
+1. **Header and sidebar, both themes.** The top bar has no instance or `db up` pill; the `Platform` button has a status dot and its tooltip names the serving instance. In the sidebar, one `L0`-`L3` button is highlighted, there are no `effective` or `cap` captions, and `Reset demo` sits clear of the bottom edge.
+2. **Copy on all five tabs.** Run Scenario A and open each tab. Card descriptions are one line, with no endpoint paths or HTTP status codes (API error alerts still show them). The Attribute tab has no separate `Reasoning` row. Card padding, borders and text contrast look consistent in light and dark.
+3. **Agent action cards.** On "Agent & history", click "Run Bounded Agent". Each header reads `Step N · <Phase> · ALLOWED/BLOCKED · <duration>`. The guardrail summary pill expands to every individual check. `args`, `result` and `raw step` start collapsed, and no `<untrusted-data>` tag appears anywhere.
+
+## Console toast notifications (manual browser checks)
+
+Do not run these automatically; run `npm run lint` and `npm run build` in `frontend/` by hand, then check at `http://localhost:3000/console` with the API running.
+
+1. **Scenario run.** Run Scenario A. A green `Scenario analyzed · AI (<adapter>)` toast appears bottom-right and fades out after 3.5 s. With a failing LLM key, an amber `AI fallback to Rules — <reason>` toast appears instead.
+2. **Actions.** Run the bounded agent, approve, execute the rollback, close, record a verdict and reset the demo. Each shows one short toast and no top-of-page success banner. A halted or escalated agent run shows an amber toast.
+3. **Refusals.** Trigger a refused action. A red toast shows the API message, and the refusal stays visible in "Responses" (or in the page banner for run, reset, kill switch and autonomy).
+4. **Stacking.** Fire three actions quickly. At most 2 toasts are visible.
+5. **API down.** Stop the API. The "API down" banner shows and background polling produces no toasts.
+
+## Blast-radius map and business impact strip (manual visual checks)
+
+Do not run these automatically; check by hand at `http://localhost:3000/console` with the API running.
+
+1. **Mesh map, both themes.** Run Scenario A and open "Attribute". Above "Attributed cause", the culprit named in the card header is red with a pulsing dot, the edge nodes leading to it are amber, other edge nodes are muted, and `fx-rates-cache`, `settlement-service` and `notification-service` are dashed and dimmed. `fx-rates-service` and `fx-rates-cache` are never both highlighted. On a `NEEDS_REVIEW` incident the header reads "Culprit not named" and no node is red.
+2. **Impact strip and download.** Open "Learn & PIR". "Impacted requests" matches the raw error count in the Observe error-rate tooltip, and the budget percentage matches "Error budget left". The label reads "Error budget remaining" until verification records `cause_removed` and `symptom_resolved`, then "Error budget saved" (unless overspent). The MTTR stat says it is an SRE benchmark estimate. "Download .md" saves `PIR-<incident id>.md` with the same text as "Preview".
+
+## Landing page navbar and hero (manual visual check)
+
+Do not run this automatically; check by hand at `http://localhost:3000/`.
+
+1. **Floating navbar, both themes.** At the top, the hero artwork reaches the top edge behind a see-through navbar and no text overlaps it. Scrolling past the hero fades in a frosted bar. The theme toggle flips navbar and hero together: light shows a bright veil with dark text and a dark "Open console" button, dark shows an emerald/slate veil with white text and a white button. Check desktop and a width below 768 px.
+
+## Console sidebar redesign (manual visual check)
+
+Do not run this automatically; check by hand at `http://localhost:3000/console` with the API running.
+
+1. **Sidebar, both themes, window about 800 px high.** After several runs, at least 3-4 incident cards are fully visible with a severity bar on the left (also on the selected card), and only the list scrolls. The `Part I (A–H)` / `Part II (I–Q)` toggle swaps the dropdown, and `Run` works for A and I. `Reset demo` sits in the Incidents header. Role and `L0`-`L3` behave as before. The collapsed and mobile sheet sidebar show no overlap.

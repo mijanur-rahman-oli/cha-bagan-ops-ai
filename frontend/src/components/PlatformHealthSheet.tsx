@@ -19,6 +19,9 @@ import type { ApiError, PlatformObservability, QualityGap } from "@/types/ops";
 interface PlatformHealthSheetProps {
   data: PlatformObservability | null;
   error: ApiError | null;
+  instance?: string;
+  dbStatus?: string;
+  apiBase: string;
   onRefresh: () => void;
 }
 
@@ -69,16 +72,26 @@ export function GapRows({ gaps }: { gaps: QualityGap[] }) {
   );
 }
 
-export default function PlatformHealthSheet({ data, error, onRefresh }: PlatformHealthSheetProps) {
+export default function PlatformHealthSheet({ data, error, instance, dbStatus, apiBase, onRefresh }: PlatformHealthSheetProps) {
   const firing = data?.firing.length ?? 0;
   const sli = data?.platform_sli;
+  const dot =
+    firing > 0 || (dbStatus && dbStatus !== "up")
+      ? "bg-bad"
+      : data?.degraded_mode
+        ? "bg-warn"
+        : data && !error
+          ? "bg-leaf"
+          : "bg-faint";
 
   return (
     <Sheet>
       <SheetTrigger
         render={<Button size="sm" variant="outline" className={cn(firing > 0 && "border-bad/60")} />}
         aria-label={firing > 0 ? `Platform health: ${firing} alert(s) firing` : "Platform health"}
+        title={instance ? `Served by ${instance} via ${apiBase}` : "Platform health"}
       >
+        <span className={cn("size-1.5 rounded-full", dot)} aria-hidden />
         <HeartPulse className={cn("size-4", firing > 0 ? "text-bad" : data?.degraded_mode ? "text-warn" : "")} aria-hidden />
         Platform
         {firing > 0 && <span className="rounded-full bg-bad-fill px-1.5 font-mono text-[10px] leading-4 text-white">{firing}</span>}
@@ -87,7 +100,7 @@ export default function PlatformHealthSheet({ data, error, onRefresh }: Platform
         <SheetHeader>
           <SheetTitle>Platform health</SheetTitle>
           <SheetDescription>
-            GET /platform/observability{data ? ` · served by ${data.instance_id} · ${data.generated_at_display}` : ""}
+            Live platform status{data ? ` · ${data.instance_id} · ${data.generated_at_display}` : ""}
           </SheetDescription>
         </SheetHeader>
 

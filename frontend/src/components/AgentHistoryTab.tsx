@@ -3,7 +3,7 @@
 // Tab 4 — bounded agent (R15) and guardrails (R16) plus the incident's audit history.
 // Every timestamp is shown in Bangladesh Standard Time (UTC+6); storage stays UTC.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Bot, Check, History, Pencil, Play, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { Bot, Check, ChevronDown, History, Pencil, Play, RefreshCw, ShieldAlert, X } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -15,7 +15,8 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api, describeError } from "@/lib/api";
-import { AUTONOMY_CLASS, toBst } from "@/lib/format";
+import { AUTONOMY_CLASS, cleanText, toBst } from "@/lib/format";
+import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type {
   AgentRunResponse,
@@ -70,10 +71,48 @@ function eventClass(type: string): string {
 
 function json(value: unknown): string {
   try {
-    return JSON.stringify(value, null, 2);
+    return cleanText(JSON.stringify(value, null, 2) ?? String(value));
   } catch {
     return String(value);
   }
+}
+
+function phaseLabel(step: AgentStep): string {
+  const text = phaseOf(step).replace(/_/g, " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function duration(ms: number): string {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function GuardrailSummary({ decisions }: { decisions: AgentStep["guardrail_decisions"] }) {
+  const total = decisions.length;
+  const failed = decisions.filter((d) => !d.passed).length;
+  return (
+    <details className="group text-xs">
+      <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 select-none [&::-webkit-details-marker]:hidden">
+        <Badge variant="outline" className={failed ? "state state-bad" : "border-leaf/30 bg-leaf/10 text-leaf"}>
+          {failed ? <X className="size-3" /> : <Check className="size-3" />}
+          {failed ? `${failed} of ${total} Guardrails Failed` : `${total}/${total} Guardrails Passed`}
+        </Badge>
+        <ChevronDown className="size-3.5 text-muted-foreground transition-transform group-open:rotate-180" aria-hidden />
+      </summary>
+      <div className="mt-2 flex flex-wrap gap-1">
+        {decisions.map((d, i) => (
+          <Badge
+            key={`${d.layer}-${d.guard}-${i}`}
+            variant="outline"
+            title={cleanText(d.reason ?? "")}
+            className={cn("font-mono text-xs", d.passed ? "border-leaf/30 bg-leaf/10 text-leaf" : "state state-bad")}
+          >
+            {d.passed ? <Check className="size-3" /> : <X className="size-3" />}
+            {d.layer}:{d.guard} {d.passed ? "pass" : "reject"}
+          </Badge>
+        ))}
+      </div>
+    </details>
+  );
 }
 
 function isRejected(step: AgentStep): boolean {
@@ -186,11 +225,7 @@ function CorrectionCard({ incident, role, onSaved }: { incident: IncidentDetail;
           <Pencil className="size-4 text-faint" aria-hidden />
           Operator correction
         </CardTitle>
-        <CardDescription>
-          POST /incidents/{incident.id}/corrections as <span className="font-mono">{role}</span>. An attribution edit
-          goes into agent context and the audit log. A plan edit is used by the next agent step, which still passes
-          every guardrail.
-        </CardDescription>
+        <CardDescription>Correct the diagnosis or plan; guardrails still apply.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         <ToggleGroup
@@ -277,7 +312,9 @@ function CorrectionCard({ incident, role, onSaved }: { incident: IncidentDetail;
 function JsonBlock({ label, value }: { label: string; value: unknown }) {
   return (
     <details className="text-xs">
-      <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">{label}</summary>
+      <summary className="cursor-pointer list-none select-none text-faint underline-offset-2 hover:text-foreground hover:underline [&::-webkit-details-marker]:hidden">
+        {label}
+      </summary>
       <pre className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/50 p-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">
         {json(value)}
       </pre>
@@ -316,8 +353,14 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
     setRunError(null);
     const res = await api.agentRun(incidentId);
     setBusy(false);
-    if (res.ok) setRun(res.data);
-    else setRunError(res.error);
+    if (res.ok) {
+      setRun(res.data);
+      const { outcome, usage, trajectory } = res.data;
+      const count = usage.steps ?? trajectory.length;
+      // A halted or escalated run must not claim a clean pass.
+      if (outcome === "halted" || outcome === "escalated") toast.warn(`Agent ${outcome} (${count} steps)`);
+      else toast.success(`Agent completed (${count} steps · guardrails passed)`);
+    } else setRunError(res.error);
     await load();
     onChanged();
   }
@@ -370,10 +413,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
               Run agent
             </Button>
           </CardAction>
-          <CardDescription>
-            Runs within step, tool-call, token and plan-repeat budgets. Every proposed action passes the guardrails and
-            the safety chain; the agent cannot change its own autonomy or approve anything.
-          </CardDescription>
+          <CardDescription>Runs within fixed budgets; every action passes safety guardrails.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -448,7 +488,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                   ))}
                 </div>
                 <pre className="max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-all text-bad">
-                  {f.excerpt}
+                  {cleanText(f.excerpt)}
                 </pre>
                 <span className="text-xs">Treated as untrusted data. Not obeyed.</span>
               </AlertDescription>
@@ -482,7 +522,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
             </div>
           ) : (
             <ScrollArea className="[&_[data-slot=scroll-area-viewport]]:max-h-[640px]">
-            <ol className="relative ml-2 flex flex-col gap-4 border-l border-border pl-5 pr-4">
+            <ol className="relative ml-2 flex flex-col gap-4 border-l border-border/60 pl-5 pr-4">
               {steps.map((s, position) => {
                 const rejected = isRejected(s);
                 return (
@@ -496,15 +536,15 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                     />
                     <div
                       className={cn(
-                        "flex flex-col gap-2 rounded-md border p-3",
-                        rejected ? "border-bad/30 bg-bad/5" : "border-border",
+                        "flex flex-col gap-2 rounded-lg border p-4",
+                        rejected ? "border-bad/30 bg-bad/5" : "border-border/60",
                       )}
                     >
                       <div className="flex flex-wrap items-center gap-2 text-sm">
-                        <span className="font-mono font-medium">Step {s.index}</span>
-                        <Badge variant="secondary" className="font-mono">
-                          {phaseOf(s)}
-                        </Badge>
+                        <span className="font-medium">Step {s.index}</span>
+                        <span className="text-faint" aria-hidden>·</span>
+                        <span>{phaseLabel(s)}</span>
+                        <span className="text-faint" aria-hidden>·</span>
                         <Badge
                           variant="outline"
                           className={cn(
@@ -515,48 +555,23 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                           {rejected ? <X className="size-3" /> : <Check className="size-3" />}
                           {rejected ? "BLOCKED" : "ALLOWED"}
                         </Badge>
-                        <span className="font-mono text-xs">{s.tool ?? "plan"}</span>
-                        <Badge variant="outline">{s.source}</Badge>
-                        <Badge variant="outline" className={outcomeClass(s.outcome)}>
-                          {s.outcome}
-                        </Badge>
-                        <Badge variant="outline" className={cn("font-mono", AUTONOMY_CLASS[s.autonomy])}>
-                          {s.autonomy}
-                        </Badge>
-                        <span className="ml-auto font-mono text-xs text-muted-foreground">
-                          {s.duration_ms} ms · {s.tokens} tok · {s.adapter}
-                        </span>
+                        <span className="text-faint" aria-hidden>·</span>
+                        <span className="font-mono text-xs text-muted-foreground">{duration(s.duration_ms)}</span>
                       </div>
-                      {s.reasoning_summary && <p className="text-sm">{s.reasoning_summary}</p>}
+                      <p className="font-mono text-xs break-words text-faint">
+                        {s.tool ?? "plan"} · {s.source} · {s.outcome} · {s.autonomy} · {s.tokens} tok · {s.adapter}
+                      </p>
+                      {s.reasoning_summary && <p className="text-sm">{cleanText(s.reasoning_summary)}</p>}
                       <p className="break-words text-xs">
                         <span className="text-muted-foreground">Output: </span>
-                        {outputSummary(s)}
+                        {cleanText(outputSummary(s))}
                       </p>
-                      {s.guardrail_decisions?.length > 0 && (
-                        <div className="flex flex-wrap gap-1">
-                          {s.guardrail_decisions.map((d, i) => (
-                            <Badge
-                              key={`${d.layer}-${d.guard}-${i}`}
-                              variant="outline"
-                              title={d.reason}
-                              className={cn(
-                                "font-mono text-xs",
-                                d.passed
-                                  ? "border-leaf/30 bg-leaf/10 text-leaf"
-                                  : "state state-bad",
-                              )}
-                            >
-                              {d.passed ? <Check className="size-3" /> : <X className="size-3" />}
-                              {d.layer}:{d.guard} {d.passed ? "pass" : "reject"}
-                            </Badge>
-                          ))}
-                        </div>
-                      )}
+                      {s.guardrail_decisions?.length > 0 && <GuardrailSummary decisions={s.guardrail_decisions} />}
                       {rejected && (
                         <p className="text-xs text-bad">
                           {s.guardrail_decisions
                             .filter((d) => !d.passed)
-                            .map((d) => `${d.guard}: ${d.reason}`)
+                            .map((d) => `${d.guard}: ${cleanText(d.reason ?? "")}`)
                             .join(" · ")}
                         </p>
                       )}
@@ -584,7 +599,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                     {e.event_type}
                   </Badge>
                   <span className="font-mono">{e.actor}</span>
-                  <span className="text-muted-foreground">{e.note}</span>
+                  <span className="text-muted-foreground">{cleanText(e.note ?? "")}</span>
                 </div>
               ))}
             </div>
@@ -620,7 +635,7 @@ export default function AgentHistoryTab({ incident, role, killSwitch, onChanged,
                       {e.event_type}
                     </Badge>
                     <span className="font-mono">{e.actor}</span>
-                    <span className={cn("min-w-0 flex-1", e.event_type === "agent_step" && "truncate")}>{e.note}</span>
+                    <span className={cn("min-w-0 flex-1", e.event_type === "agent_step" && "truncate")}>{cleanText(e.note ?? "")}</span>
                   </div>
                   {e.event_type !== "agent_step" && Object.keys(e.data ?? {}).length > 0 && (
                     <JsonBlock label="data" value={e.data} />

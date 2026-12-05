@@ -202,6 +202,19 @@
 .state.state-bad { color: var(--bad); border-color: color-mix(in oklab, var(--bad) 40%, transparent); }
 .state.state-bad::before { background: var(--bad); }
 
+/* Toasts (components/Toaster.tsx): fade in, hold, fade out. Duration matches TOAST_MS in lib/toast.ts. */
+@keyframes toast-life {
+  0% { opacity: 0; transform: translateY(8px); }
+  5%, 88% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(0); }
+}
+.toast {
+  animation: toast-life 3500ms ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast { animation: none; }
+}
+
 /* Landing: one short entrance for the hero, nothing loops. */
 @keyframes landing-rise {
   from { opacity: 0; transform: translateY(8px); }

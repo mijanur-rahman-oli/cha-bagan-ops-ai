@@ -14,7 +14,6 @@ import {
   ShieldCheck,
   ThumbsDown,
   ThumbsUp,
-  X,
 } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
@@ -29,8 +28,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { api, describeError } from "@/lib/api";
+import { api } from "@/lib/api";
 import { AUTONOMY_CLASS, STATUS_CLASS, burn, pct } from "@/lib/format";
+import { toast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import type { ApiResult, IncidentDetail, JsonObject, PlanStep, RecoveryPlan, Role, Status } from "@/types/ops";
 
@@ -39,7 +39,6 @@ interface RemediateTabProps {
   role: Role;
   onRoleChange: (role: Role) => void;
   onChanged: () => void;
-  onError: (title: string, text: string) => void;
 }
 
 /** Recovery ladder order (core/engines/safety_chain.py LADDER). */
@@ -63,7 +62,6 @@ function Remediation({
   role,
   onRoleChange,
   onChanged,
-  onError,
 }: RemediateTabProps & { incident: IncidentDetail }) {
   const stored = incident.plans as unknown as RecoveryPlan[];
   const [created, setCreated] = useState<RecoveryPlan | null>(null);
@@ -78,17 +76,13 @@ function Remediation({
   const [sent, setSent] = useState<Record<string, JsonObject>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [log, setLog] = useState<Entry[]>([]);
-  const [failure, setFailure] = useState<{ label: string; text: string } | null>(null);
   const approvals = useMemo(() => approvalsFrom(incident), [incident]);
 
   async function call(label: string, run: () => Promise<ApiResult<JsonObject>>): Promise<ApiResult<JsonObject>> {
     setBusy(label);
-    setFailure(null);
     const res = await run();
     setBusy(null);
-    if (!res.ok) setFailure({ label, text: describeError(res.error) });
     setLog((prev) => [{ id: Date.now() + Math.random(), label, res }, ...prev].slice(0, 8));
-    if (!res.ok && res.error.status === 0) onError(`${label} failed`, res.error.message);
     if (res.ok) onChanged();
     return res;
   }
@@ -110,7 +104,9 @@ function Remediation({
       decision === "escalate"
         ? { decision, actor: role, action_id: step.action_id, note: note.trim() || `escalated by ${role}` }
         : { decision, approver: role, role, action_id: step.action_id, plan_id: plan.plan_id, note: note.trim() };
-    void call(`${decision} ${step.action_id}`, () => api.approve(incident.id, body));
+    void call(`${decision} ${step.action_id}`, () => api.approve(incident.id, body)).then((res) => {
+      if (res.ok && decision === "approve") toast.success("Plan approved · ready to execute");
+    });
   }
 
   function actionBody(s: PlanStep, p: RecoveryPlan, dryRun: boolean): JsonObject {
@@ -133,7 +129,12 @@ function Remediation({
     const body = actionBody(step, plan, dryRun);
     if (!dryRun) setSent((prev) => ({ ...prev, [step.action_id]: body }));
     const label = dryRun ? "Dry run" : "Execute";
-    void call(`${label} ${step.action_id}`, () => api.executeAction(incident.id, body));
+    const noun = step.rung === "roll_back" ? "Rollback" : "Action";
+    void call(`${label} ${step.action_id}`, () => api.executeAction(incident.id, body)).then((res) => {
+      if (!res.ok || dryRun || res.data.replayed === true) return;
+      if (res.data.result === "failed") toast.warn("Execution failed · see responses");
+      else toast.success(`${noun} executed · verify recovery`);
+    });
   }
 
   function replay() {
@@ -170,17 +171,6 @@ function Remediation({
 
   return (
     <div className="flex flex-col gap-4">
-      {failure && (
-        <Alert variant="destructive" role="alert">
-          <AlertTitle>{failure.label} failed</AlertTitle>
-          <AlertDescription className="flex items-start justify-between gap-4">
-            <span className="break-all font-mono text-xs">{failure.text}</span>
-            <Button variant="ghost" size="icon-sm" onClick={() => setFailure(null)} aria-label="Dismiss error">
-              <X />
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
       <SolutionCard incident={incident} plan={plan} role={role} onRoleChange={onRoleChange} />
       {/* ------------------------------------------------------------ plan */}
       <Card>
@@ -195,10 +185,7 @@ function Remediation({
               </span>
             )}
           </CardTitle>
-          <CardDescription>
-            Ordered recovery ladder from the attributed cause. Gated rungs need an approver; GitOps-owned targets roll
-            back through a revert PR.
-          </CardDescription>
+          <CardDescription>Generate a recovery plan to review safety checks and execute rollback.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div className="flex flex-wrap items-end gap-3">
@@ -230,7 +217,7 @@ function Remediation({
 
           {!plan ? (
             <p className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
-              No plan yet. A plan needs an attributed cause (409 ATTRIBUTION_REQUIRED otherwise).
+              No plan yet. Attribute a cause first.
             </p>
           ) : (
             <ol className="flex flex-col gap-2">
@@ -313,10 +300,7 @@ function Remediation({
                 {step.target} · {step.channel} · {step.action_id}
               </span>
             </CardTitle>
-            <CardDescription>
-              Approve, then execute. The safety chain runs outside the LLM and may refuse with 409. Approvals expire
-              after 10 minutes.
-            </CardDescription>
+            <CardDescription>Approve, then execute. Approvals expire after 10 minutes.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <SafetyChain incident={incident} step={step} />
@@ -386,9 +370,12 @@ function Remediation({
               </Button>
             </div>
             {sent[step.action_id] && (
-              <code className="block truncate text-xs text-muted-foreground">
-                {JSON.stringify(sent[step.action_id])}
-              </code>
+              <details className="text-xs">
+                <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">
+                  request details
+                </summary>
+                <code className="mt-1 block break-all text-muted-foreground">{JSON.stringify(sent[step.action_id])}</code>
+              </details>
             )}
           </CardContent>
         </Card>
@@ -442,14 +429,10 @@ function ResultView({ res }: { res: ApiResult<JsonObject> }) {
     >
       {replayed ? <Repeat /> : <CheckCircle2 />}
       <AlertTitle className="flex flex-wrap items-center gap-2">
-        <span className="font-mono">{res.status}</span>
-        {replayed ? (
+        <span>{replayed ? "Replayed" : "Accepted"}</span>
+        {replayed && (
           <Badge variant="outline" className="border-border text-muted-foreground">
-            replayed: true — side effect not applied again
-          </Badge>
-        ) : (
-          <Badge variant="outline" className="text-muted-foreground">
-            replayed: false
+            side effect not applied again
           </Badge>
         )}
         {result && <span className="font-mono">{result}</span>}
@@ -515,7 +498,9 @@ function VerifyClose({ incident, role, busy, call }: {
   }
 
   function close() {
-    void call("Close incident", () => api.close(incident.id, { actor: role, recovery: recovery.trim() }));
+    void call("Close incident", () => api.close(incident.id, { actor: role, recovery: recovery.trim() })).then((res) => {
+      if (res.ok && res.data.replayed !== true) toast.success("Incident closed · marked resolved");
+    });
   }
 
   return (
@@ -526,16 +511,13 @@ function VerifyClose({ incident, role, busy, call }: {
             <ShieldCheck className="size-4" aria-hidden />
             Verification
           </CardTitle>
-          <CardDescription>
-            Both <span className="font-mono">cause_removed</span> and <span className="font-mono">symptom_resolved</span>{" "}
-            must hold. Only accepted while <span className="font-mono">VERIFYING</span>.
-          </CardDescription>
+          <CardDescription>Both cause removal and symptom recovery must be verified before closing.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <div className="flex flex-wrap gap-6 text-xs">
             <label className="flex items-center gap-2">
               <Switch checked={causeRemoved} onCheckedChange={setCauseRemoved} disabled={measured} aria-label="cause_removed" />
-              <span className="font-mono">cause_removed</span>
+              <span>Cause removed</span>
             </label>
             <label className="flex items-center gap-2">
               <Switch
@@ -544,7 +526,7 @@ function VerifyClose({ incident, role, busy, call }: {
                 disabled={measured}
                 aria-label="symptom_resolved"
               />
-              <span className="font-mono">symptom_resolved</span>
+              <span>Symptom resolved</span>
             </label>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -592,9 +574,7 @@ function VerifyClose({ incident, role, busy, call }: {
               {incident.status}
             </Badge>
           </CardTitle>
-          <CardDescription>
-            RESOLVED only from VERIFYING with a verified recovery; otherwise 409 VERIFICATION_REQUIRED.
-          </CardDescription>
+          <CardDescription>Available once recovery is verified.</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           <label className="flex flex-col gap-1 text-xs text-muted-foreground">
@@ -606,7 +586,7 @@ function VerifyClose({ incident, role, busy, call }: {
               variant="secondary"
               onClick={close}
               disabled={busy !== null || !recovery.trim() || incident.status === "RESOLVED"}
-              title={incident.status !== "VERIFYING" ? "API will refuse unless VERIFYING with a verified recovery" : undefined}
+              title={incident.status !== "VERIFYING" ? "Available once recovery is verified" : undefined}
             >
               <CheckCircle2 />
               Close Incident

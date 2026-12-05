@@ -35,6 +35,7 @@ import type {
   TelemetryQuality,
   TrajectoryResponse,
 } from "@/types/ops";
+import { toast } from "@/lib/toast";
 
 // Defaults to API instance 1 on :8001. Point at the nginx load balancer (:8080) with one line in
 // frontend/.env.local: NEXT_PUBLIC_API_URL=http://127.0.0.1:8080 (template: frontend/.env.example).
@@ -85,6 +86,12 @@ function toError(status: number, body: unknown, fallback: string): ApiError {
   };
 }
 
+/** Every failed action (non-GET) gets a red toast here. GETs include background polls, so callers decide. */
+function fail(method: Method, error: ApiError): { ok: false; error: ApiError } {
+  if (method !== "GET") toast.error(error.message);
+  return { ok: false, error };
+}
+
 /** `text: true` returns the raw response body (YAML / Markdown routes) instead of parsing JSON. */
 async function request<T>(
   method: Method,
@@ -103,16 +110,13 @@ async function request<T>(
       cache: "no-store",
     });
   } catch (err) {
-    return {
-      ok: false,
-      error: {
-        status: 0,
-        error: "NETWORK_ERROR",
-        message: `cannot reach ${API_BASE}`,
-        detail: err instanceof Error ? err.message : String(err),
-        extra: {},
-      },
-    };
+    return fail(method, {
+      status: 0,
+      error: "NETWORK_ERROR",
+      message: `cannot reach ${API_BASE}`,
+      detail: err instanceof Error ? err.message : String(err),
+      extra: {},
+    });
   }
 
   const text = await response.text();
@@ -126,7 +130,7 @@ async function request<T>(
   }
 
   if (!response.ok) {
-    return { ok: false, error: toError(response.status, parsed, response.statusText || "request failed") };
+    return fail(method, toError(response.status, parsed, response.statusText || "request failed"));
   }
   return { ok: true, status: response.status, data: (opts.text ? text : parsed) as T };
 }

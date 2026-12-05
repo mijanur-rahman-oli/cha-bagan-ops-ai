@@ -2,11 +2,12 @@
 // Copy comes from README.md; the console lives at /console.
 import Image from "next/image";
 import Link from "next/link";
-import { Activity, ArrowRight } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 
 import GateChain from "@/components/landing/GateChain";
 import HeroBackdrop, { RIDGE_PATH, RIDGE_VIEWBOX } from "@/components/landing/HeroBackdrop";
-import { ThemeToggle } from "@/components/ThemeToggle";
+import LandingNav from "@/components/landing/LandingNav";
+import { LANDING_CTA, LANDING_LINK } from "@/components/landing/styles";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -39,9 +40,6 @@ const LIFECYCLE = [
 // Alternate sections: a faint leaf tone at the top fading into the page, instead of a flat fill.
 const BAND = "bg-linear-to-b from-[var(--landing-band)] to-background";
 
-const NAV_LINK =
-  "rounded-md px-2 py-1 text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none";
-
 function SectionTitle({ id, eyebrow, children }: { id?: string; eyebrow: string; children: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-2">
@@ -71,33 +69,11 @@ function Feature({ tag, title, children, className }: {
 export default function LandingPage() {
   return (
     <div className="flex min-h-full flex-col">
-      {/* ------------------------------------------------------------------ nav */}
-      <header className="sticky top-0 z-30 border-b border-border bg-background/90 backdrop-blur-sm">
-        <nav className="mx-auto flex h-14 w-full max-w-7xl items-center gap-6 px-6 md:px-8" aria-label="Main">
-          <Link href="/" className="flex items-center gap-2 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
-            <Activity className="size-4 text-leaf" aria-hidden />
-            <span className="text-sm font-medium">CHA-BAGAN OPS AI</span>
-          </Link>
-          <div className="hidden items-center gap-2 md:flex">
-            <a href="#how" className={NAV_LINK}>
-              How it works
-            </a>
-            <a href="#safety" className={NAV_LINK}>
-              Safety
-            </a>
-          </div>
-          <div className="ml-auto flex items-center gap-2">
-            <ThemeToggle />
-            <Link href="/console" className={buttonVariants({ size: "default" })}>
-              Open console
-            </Link>
-          </div>
-        </nav>
-      </header>
+      <LandingNav />
 
       <main className="flex flex-1 flex-col">
         {/* ------------------------------------------------------------------ hero */}
-        <section className="relative isolate overflow-hidden" aria-labelledby="hero-title">
+        <section id="landing-hero" className="relative isolate overflow-hidden" aria-labelledby="hero-title">
           {HERO_IMAGE ? (
             <>
               <Image
@@ -109,49 +85,41 @@ export default function LandingPage() {
                 // anchor to the top: when the hero is wider than the picture, crop the bottom, never the sky
                 className="-z-20 object-cover object-top"
               />
-              {/* Text sits on the left, over the bright sunrise: shade that side toward the page colour so the
-                  headline keeps contrast in both themes, and leave the right of the picture clear. */}
+              {/* Text sits on the left, over the bright sunrise: veil that side (mist in light, deep emerald/slate
+                  in dark) so the headline keeps contrast, and let the right of the picture show through. */}
               <div
-                className="absolute inset-0 -z-10 hidden md:block"
-                style={{
-                  background:
-                    "linear-gradient(to right, color-mix(in oklab, var(--background) 92%, transparent) 0%, color-mix(in oklab, var(--background) 78%, transparent) 38%, color-mix(in oklab, var(--background) 20%, transparent) 62%, transparent 80%)",
-                }}
+                className="absolute inset-0 -z-10 hidden bg-linear-to-r from-white/75 via-white/40 to-transparent md:block dark:from-slate-950/90 dark:via-emerald-950/60 dark:to-transparent"
                 aria-hidden
               />
               {/* On narrow screens the text spans the full width, so shade evenly instead. */}
-              <div
-                className="absolute inset-0 -z-10 md:hidden"
-                style={{ background: "color-mix(in oklab, var(--background) 80%, transparent)" }}
-                aria-hidden
-              />
+              <div className="absolute inset-0 -z-10 bg-white/65 md:hidden dark:bg-slate-950/75" aria-hidden />
               {/* fade the bottom edge into the next section */}
-              <div className="absolute inset-x-0 bottom-0 -z-10 h-32 bg-linear-to-b from-transparent to-background" aria-hidden />
+              <div className="absolute inset-x-0 bottom-0 -z-10 h-24 bg-linear-to-b from-transparent to-background dark:h-32" aria-hidden />
             </>
           ) : (
             <HeroBackdrop />
           )}
           {/* text block on the shaded left side, vertically centred a little above the middle */}
-          <div className="mx-auto flex min-h-[calc(100svh-56px)] w-full max-w-7xl flex-col justify-center px-6 pt-16 pb-28 md:px-8">
+          <div className="mx-auto flex min-h-svh w-full max-w-7xl flex-col justify-center px-6 pt-24 pb-28 md:px-8">
             <div className="landing-rise flex max-w-2xl flex-col gap-6">
-              <span className="font-mono text-xs text-faint">Team IdeaX · AI Builders Hackathon 2026</span>
+              <span className="font-mono text-xs text-slate-600 dark:text-slate-300">Team IdeaX · AI Builders Hackathon 2026</span>
               <h1
                 id="hero-title"
-                className="font-display text-4xl leading-10 font-medium text-balance md:text-5xl md:leading-14 xl:text-[56px] xl:leading-15"
+                className="font-display text-4xl leading-10 font-medium text-balance text-slate-900 dark:text-white md:text-5xl md:leading-14 xl:text-[56px] xl:leading-15"
               >
                 An incident commander for the mesh, with a human in charge
               </h1>
-              <p className="max-w-[56ch] text-base leading-7 text-muted-foreground">
+              <p className="max-w-[56ch] text-base leading-7 text-slate-700 dark:text-slate-200">
                 A bounded agent that decides whether an SLO is actually burning, traces the failure to a specific
                 configuration change and proposes a safe recovery. It refuses to act when a human or a second controller
                 already owns the outcome.
               </p>
               <div className="flex flex-wrap items-center gap-4">
-                <Link href="/console" className={buttonVariants({ size: "lg", className: "px-4" })}>
+                <Link href="/console" className={cn(buttonVariants({ size: "lg", className: "px-4" }), LANDING_CTA)}>
                   Open console
                   <ArrowRight data-icon="inline-end" aria-hidden />
                 </Link>
-                <a href="#how" className={NAV_LINK}>
+                <a href="#how" className={LANDING_LINK}>
                   How it works
                 </a>
               </div>
